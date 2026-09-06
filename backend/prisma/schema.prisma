@@ -1,0 +1,375 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum UserRole {
+  PATIENT
+  CAREGIVER
+  DOCTOR
+  ADMIN
+}
+
+enum UserStatus {
+  ACTIVE
+  INACTIVE
+  PENDING
+}
+
+enum MemoryType {
+  PEOPLE
+  PLACES
+  OBJECTS
+  EVENTS
+  PERSONAL_FACTS
+  ROUTINES
+}
+
+enum CognitiveDomain {
+  RECALL
+  RECOGNITION
+  ATTENTION
+  ORIENTATION
+  LANGUAGE
+}
+
+enum ActivityDifficulty {
+  GENTLE
+  GUIDED
+  FOCUSED
+}
+
+enum SessionStatus {
+  IN_PROGRESS
+  COMPLETED
+  ABANDONED
+}
+
+enum ReminderRecurrence {
+  DAILY
+  WEEKLY
+  MONTHLY
+  ONCE
+}
+
+enum AuditAction {
+  CREATE
+  READ
+  UPDATE
+  DELETE
+  LOGIN
+  LOGOUT
+}
+
+model User {
+  id String @id @default(uuid())
+  email String @unique
+  phone String? @unique
+  passwordHash String
+  fullName String
+  role UserRole
+  avatarUrl String?
+  language String @default("EN")
+  status UserStatus @default(ACTIVE)
+  lastActiveAt DateTime?
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+  patientProfile PatientProfile?
+  caregiverLinks CaregiverPatient[] @relation("Caregiver")
+  patientLinks CaregiverPatient[] @relation("Patient")
+  doctorLinks DoctorPatient[] @relation("Doctor")
+  patientDoctorLinks DoctorPatient[] @relation("PatientDoctor")
+  primaryCaregiverFor PatientProfile[] @relation("PrimaryCaregiver")
+  assignedDoctorFor PatientProfile[] @relation("AssignedDoctor")
+  memories Memory[] @relation("MemoryCreator")
+  patientMemories Memory[] @relation("MemoryPatient")
+  routines Routine[] @relation("RoutineCreator")
+  patientRoutines Routine[] @relation("RoutinePatient")
+  routineCompletions RoutineCompletion[]
+  sessions Session[]
+  performanceRecords PerformanceRecord[]
+  clinicalNotes ClinicalNote[] @relation("ClinicalNoteAuthor")
+  patientNotes ClinicalNote[] @relation("ClinicalNotePatient")
+  reports Report[]
+  auditLogs AuditLog[]
+  alerts Alert[]
+  @@index([role])
+  @@index([status])
+}
+
+model PatientProfile {
+  id String @id @default(uuid())
+  userId String @unique
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+  dateOfBirth DateTime?
+  clinicalStage String?
+  primaryCaregiverId String?
+  primaryCaregiver User? @relation("PrimaryCaregiver", fields: [primaryCaregiverId], references: [id], onDelete: SetNull)
+  assignedDoctorId String?
+  assignedDoctor User? @relation("AssignedDoctor", fields: [assignedDoctorId], references: [id], onDelete: SetNull)
+  emergencyContact Json?
+  medicalNotes String?
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+  @@index([primaryCaregiverId])
+  @@index([assignedDoctorId])
+}
+
+model CaregiverPatient {
+  id String @id @default(uuid())
+  caregiverId String
+  caregiver User @relation("Caregiver", fields: [caregiverId], references: [id], onDelete: Cascade)
+  patientId String
+  patient User @relation("Patient", fields: [patientId], references: [id], onDelete: Cascade)
+  relationship String
+  permissions Json?
+  isPrimary Boolean @default(false)
+  createdAt DateTime @default(now())
+  @@unique([caregiverId, patientId])
+  @@index([caregiverId])
+  @@index([patientId])
+}
+
+model DoctorPatient {
+  id String @id @default(uuid())
+  doctorId String
+  doctor User @relation("Doctor", fields: [doctorId], references: [id], onDelete: Cascade)
+  patientId String
+  patient User @relation("PatientDoctor", fields: [patientId], references: [id], onDelete: Cascade)
+  assignedAt DateTime @default(now())
+  notes String?
+  @@unique([doctorId, patientId])
+  @@index([doctorId])
+  @@index([patientId])
+}
+
+model Memory {
+  id String @id @default(uuid())
+  patientId String
+  patient User @relation("MemoryPatient", fields: [patientId], references: [id], onDelete: Cascade)
+  type MemoryType
+  title String
+  relationship String?
+  description String?
+  imageUrl String?
+  audioUrl String?
+  metadata Json?
+  createdById String?
+  createdBy User? @relation("MemoryCreator", fields: [createdById], references: [id], onDelete: SetNull)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+  @@index([patientId])
+  @@index([type])
+  @@index([createdAt])
+}
+
+model Activity {
+  id String @id @default(uuid())
+  key String @unique
+  name String
+  description String?
+  icon String?
+  cognitiveDomain CognitiveDomain
+  difficulty ActivityDifficulty
+  language String @default("EN")
+  estimatedMinutes Int?
+  isActive Boolean @default(true)
+  metadata Json?
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+  questions ActivityQuestion[]
+  sessions Session[]
+  @@index([cognitiveDomain])
+  @@index([difficulty])
+  @@index([isActive])
+}
+
+model ActivityQuestion {
+  id String @id @default(uuid())
+  activityId String
+  activity Activity @relation(fields: [activityId], references: [id], onDelete: Cascade)
+  question String
+  options Json?
+  correctAnswer String
+  mediaUrl String?
+  order Int @default(0)
+  metadata Json?
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+  responses SessionResponse[]
+  @@index([activityId])
+  @@index([order])
+}
+
+model Session {
+  id String @id @default(uuid())
+  patientId String
+  patient User @relation(fields: [patientId], references: [id], onDelete: Cascade)
+  activityId String
+  activity Activity @relation(fields: [activityId], references: [id], onDelete: Cascade)
+  status SessionStatus @default(IN_PROGRESS)
+  score Float?
+  difficulty ActivityDifficulty
+  durationSeconds Int?
+  hintsUsed Int @default(0)
+  language String @default("EN")
+  startedAt DateTime @default(now())
+  completedAt DateTime?
+  metadata Json?
+  responses SessionResponse[]
+  performanceRecords PerformanceRecord[]
+  @@index([patientId])
+  @@index([activityId])
+  @@index([startedAt])
+  @@index([status])
+}
+
+model SessionResponse {
+  id String @id @default(uuid())
+  sessionId String
+  session Session @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+  questionId String
+  question ActivityQuestion @relation(fields: [questionId], references: [id], onDelete: Cascade)
+  userAnswer String
+  isCorrect Boolean
+  responseTimeMs Int?
+  hintsUsed Int @default(0)
+  createdAt DateTime @default(now())
+  @@index([sessionId])
+  @@index([questionId])
+}
+
+model PerformanceRecord {
+  id String @id @default(uuid())
+  patientId String
+  patient User @relation(fields: [patientId], references: [id], onDelete: Cascade)
+  sessionId String?
+  session Session? @relation(fields: [sessionId], references: [id], onDelete: SetNull)
+  cognitiveDomain CognitiveDomain
+  score Float
+  source String
+  recordedAt DateTime @default(now())
+  metadata Json?
+  @@index([patientId])
+  @@index([cognitiveDomain])
+  @@index([recordedAt])
+}
+
+model Routine {
+  id String @id @default(uuid())
+  patientId String
+  patient User @relation("RoutinePatient", fields: [patientId], references: [id], onDelete: Cascade)
+  title String
+  description String?
+  timeOfDay DateTime
+  recurrence ReminderRecurrence @default(DAILY)
+  recurrenceDays Json?
+  isActive Boolean @default(true)
+  createdById String?
+  createdBy User? @relation("RoutineCreator", fields: [createdById], references: [id], onDelete: SetNull)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+  completions RoutineCompletion[]
+  reminders Reminder[]
+  @@index([patientId])
+  @@index([isActive])
+}
+
+model RoutineCompletion {
+  id String @id @default(uuid())
+  routineId String
+  routine Routine @relation(fields: [routineId], references: [id], onDelete: Cascade)
+  patientId String
+  patient User @relation(fields: [patientId], references: [id], onDelete: Cascade)
+  completedAt DateTime @default(now())
+  notes String?
+  syncedAt DateTime?
+  @@index([routineId])
+  @@index([patientId])
+  @@index([completedAt])
+}
+
+model Reminder {
+  id String @id @default(uuid())
+  routineId String
+  routine Routine @relation(fields: [routineId], references: [id], onDelete: Cascade)
+  title String
+  message String?
+  remindAt DateTime
+  recurrence ReminderRecurrence @default(ONCE)
+  recurrenceDays Json?
+  isActive Boolean @default(true)
+  isVoiceEnabled Boolean @default(false)
+  sentAt DateTime?
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+  @@index([routineId])
+  @@index([remindAt])
+  @@index([isActive])
+}
+
+model ClinicalNote {
+  id String @id @default(uuid())
+  patientId String
+  patient User @relation("ClinicalNotePatient", fields: [patientId], references: [id], onDelete: Cascade)
+  authorId String
+  author User @relation("ClinicalNoteAuthor", fields: [authorId], references: [id], onDelete: Cascade)
+  note String
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+  @@index([patientId])
+  @@index([authorId])
+  @@index([createdAt])
+}
+
+model Report {
+  id String @id @default(uuid())
+  patientId String
+  patient User @relation(fields: [patientId], references: [id], onDelete: Cascade)
+  generatedBy String
+  type String
+  content Json
+  pdfUrl String?
+  createdAt DateTime @default(now())
+  @@index([patientId])
+  @@index([type])
+  @@index([createdAt])
+}
+
+model Alert {
+  id String @id @default(uuid())
+  userId String
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+  type String
+  title String
+  message String
+  isRead Boolean @default(false)
+  metadata Json?
+  createdAt DateTime @default(now())
+  readAt DateTime?
+  @@index([userId])
+  @@index([isRead])
+  @@index([createdAt])
+}
+
+model AuditLog {
+  id String @id @default(uuid())
+  userId String?
+  user User? @relation(fields: [userId], references: [id], onDelete: SetNull)
+  action AuditAction
+  entity String
+  entityId String
+  oldData Json?
+  newData Json?
+  ipAddress String?
+  userAgent String?
+  createdAt DateTime @default(now())
+  @@index([userId])
+  @@index([entity])
+  @@index([entityId])
+  @@index([createdAt])
+}

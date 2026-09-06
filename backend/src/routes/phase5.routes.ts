@@ -1,0 +1,26 @@
+import { Router } from "express";
+import * as c from "../controllers/phase5.controller.js";
+import { authenticate, authorizePatientAccess, requireRoles } from "../middleware/auth.js";
+import { validate } from "../middleware/validate.js";
+import * as v from "../validation/phase5.js";
+
+export const phase5Router = Router({ mergeParams: true });
+phase5Router.use(authenticate, authorizePatientAccess());
+phase5Router.post("/sessions", requireRoles("PATIENT", "ADMIN"), validate(v.startSessionSchema), c.start);
+phase5Router.get("/sessions", requireRoles("PATIENT", "CAREGIVER", "DOCTOR", "ADMIN"), validate(v.patientSchema), c.sessionList);
+phase5Router.get("/sessions/:sessionId", requireRoles("PATIENT", "CAREGIVER", "DOCTOR", "ADMIN"), validate(v.sessionSchema), c.sessionGet);
+phase5Router.post("/sessions/:sessionId/responses", requireRoles("PATIENT", "ADMIN"), validate(v.responseSchema), c.response);
+phase5Router.post("/sessions/:sessionId/complete", requireRoles("PATIENT", "ADMIN"), validate(v.sessionSchema), c.complete);
+phase5Router.post("/sessions/:sessionId/abandon", requireRoles("PATIENT", "ADMIN"), validate(v.sessionSchema), c.abandon);
+phase5Router.get("/performance", requireRoles("PATIENT", "CAREGIVER", "DOCTOR", "ADMIN"), validate(v.patientSchema), c.performance);
+phase5Router.post("/reports", requireRoles("DOCTOR", "ADMIN"), validate(v.patientSchema), c.generateReport);
+phase5Router.get("/reports", requireRoles("PATIENT", "CAREGIVER", "DOCTOR", "ADMIN"), validate(v.patientSchema), c.reportList);
+phase5Router.get("/routines", requireRoles("PATIENT", "CAREGIVER", "ADMIN"), validate(v.patientSchema), c.routineList);
+phase5Router.post("/routines", requireRoles("PATIENT", "CAREGIVER", "ADMIN"), validate(v.createRoutineSchema), c.routineCreate);
+phase5Router.patch("/routines/:routineId", requireRoles("PATIENT", "CAREGIVER", "ADMIN"), validate(v.updateRoutineSchema), c.routineUpdate);
+phase5Router.delete("/routines/:routineId", requireRoles("PATIENT", "CAREGIVER", "ADMIN"), validate(v.routineSchema), c.routineDelete);
+phase5Router.post("/routines/:routineId/completions", requireRoles("PATIENT", "CAREGIVER", "ADMIN"), validate(v.routineSchema), c.routineComplete);
+phase5Router.get("/routines/:routineId/reminders", requireRoles("PATIENT", "CAREGIVER", "ADMIN"), validate(v.routineSchema), c.reminderList);
+phase5Router.post("/routines/:routineId/reminders", requireRoles("PATIENT", "CAREGIVER", "ADMIN"), validate(v.createReminderSchema), c.reminderCreate);
+phase5Router.patch("/routines/:routineId/reminders/:reminderId", requireRoles("PATIENT", "CAREGIVER", "ADMIN"), validate(v.updateReminderSchema), c.reminderUpdate);
+phase5Router.delete("/routines/:routineId/reminders/:reminderId", requireRoles("PATIENT", "CAREGIVER", "ADMIN"), validate(v.reminderSchema), c.reminderDelete);
