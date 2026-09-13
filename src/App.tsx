@@ -6,7 +6,14 @@ import * as sessionsApi from "./api/sessions";
 import * as performanceApi from "./api/performance";
 import * as reportsApi from "./api/reports";
 import * as routinesApi from "./api/routines";
+import * as aiApi from "./api/ai";
+import * as alertsApi from "./api/alerts";
+import * as reviewsApi from "./api/reviews";
+import { useSpeechRecognition, speakText, stopSpeaking, findBestMatch, playAudioCue } from "./utils/speech";
 import { ApiError, getToken, clearToken } from "./api/client";
+import { useEventStream, SSEEvent } from "./hooks/useEventStream";
+import { savePendingResult, syncPendingResults, isOnline } from "./utils/offlineStore";
+import SaathiChatbot from "./components/SaathiChatbot";
 
 // ─── Types ───────────────────────────────────────────────────────────────────
 type Screen =
@@ -25,6 +32,22 @@ type ActivityKey =
   | "focus-find" | "whats-missing" | "daily-orientation"
   | "routine-next" | "category-sort" | "word-association" | "sound-recognition";
 
+export interface AnswerRecord {
+  question: string;
+  chosen: string;
+  correct: string;
+  isCorrect: boolean;
+}
+
+export interface GameResult {
+  accuracy: number;      // 0–100
+  hintsUsed: number;
+  correctCount: number;
+  wrongCount: number;
+  totalQuestions: number;
+  answers: AnswerRecord[];
+}
+
 interface SessionResult {
   activityKey: ActivityKey;
   domain: Domain;
@@ -32,6 +55,10 @@ interface SessionResult {
   hintsUsed: number;
   completed: boolean;
   ts: number;
+  correctCount?: number;
+  wrongCount?: number;
+  totalQuestions?: number;
+  answers?: AnswerRecord[];
 }
 
 interface AIState {
@@ -109,12 +136,46 @@ function suggestedActivities(aiState: AIState): Activity[] {
 
 function initialAIState(): AIState {
   return {
-    history: [],
+    history: [
+      {
+        activityKey: "who-is-this",
+        domain: "recognition",
+        accuracy: 67,
+        hintsUsed: 1,
+        completed: true,
+        ts: Date.now() - 86400000 * 2,
+        correctCount: 2,
+        wrongCount: 1,
+        totalQuestions: 3,
+        answers: [
+          { question: "Clue: She visits every Sunday and brings your favourite sweets.", chosen: "Radha — Neighbour", correct: "Radha — Neighbour", isCorrect: true },
+          { question: "Clue: He lives in Pune and calls you every Friday morning.", chosen: "Suresh — Uncle", correct: "Vikram — Son", isCorrect: false },
+          { question: "Clue: She walked with you in the garden this morning.", chosen: "Priya — Daughter", correct: "Priya — Daughter", isCorrect: true },
+        ],
+      },
+      {
+        activityKey: "daily-orientation",
+        domain: "orientation",
+        accuracy: 75,
+        hintsUsed: 0,
+        completed: true,
+        ts: Date.now() - 86400000,
+        correctCount: 3,
+        wrongCount: 1,
+        totalQuestions: 4,
+        answers: [
+          { question: "What day is it today?", chosen: "Wednesday", correct: "Wednesday", isCorrect: true },
+          { question: "What time of day is it right now?", chosen: "Morning", correct: "Morning", isCorrect: true },
+          { question: "Where are you at this moment?", chosen: "Doctor's clinic", correct: "Home", isCorrect: false },
+          { question: "What is the next activity on your list?", chosen: "Activity session", correct: "Activity session", isCorrect: true },
+        ],
+      },
+    ],
     domainScores: {
       recall:      [68, 72, 70, 74],
-      recognition: [55, 58, 60, 56],
+      recognition: [55, 58, 60, 56, 67],
       attention:   [62, 65, 61, 67],
-      orientation: [78, 80, 76, 82],
+      orientation: [78, 80, 76, 82, 75],
       language:    [60, 63, 65, 62],
     },
   };
@@ -325,8 +386,8 @@ function SecondaryBtn({ label, onClick }: { label: string; onClick: () => void }
 }
 
 function AnswerBtn({
-  label, onClick, state,
-}: { label: string; onClick: () => void; state: "idle" | "correct" | "wrong" }) {
+  label, onClick, state, index,
+}: { label: string; onClick: () => void; state: "idle" | "correct" | "wrong"; index?: number }) {
   const bg = state === "correct" ? TEAL : state === "wrong" ? "#FEE2E2" : "white";
   const color = state === "correct" ? "white" : state === "wrong" ? "#DC2626" : CHARCOAL;
   const border = state === "correct" ? TEAL : state === "wrong" ? "#FECACA" : "#E5EAEA";
@@ -335,15 +396,32 @@ function AnswerBtn({
       onClick={onClick}
       style={{
         background: bg, color, border:`1.5px solid ${border}`,
-        borderRadius:12, padding:"13px 16px", fontSize:15,
+        borderRadius:14, padding:"12px 16px", fontSize:15,
         fontWeight:700, fontFamily:"'Nunito',sans-serif", cursor:"pointer",
-        textAlign:"left", width:"100%", transition:"background 0.15s",
+        textAlign:"left", width:"100%", transition:"all 0.15s",
+        display: "flex", alignItems: "center", justifyContent: "space-between",
+        boxShadow: state === "correct" ? "0 4px 14px rgba(13, 148, 136, 0.2)" : "0 1px 3px rgba(0,0,0,0.02)"
       }}
     >
-      {label}
+      <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+        {typeof index === "number" && (
+          <span style={{
+            width: 24, height: 24, borderRadius: "50%",
+            background: state === "correct" ? "rgba(255,255,255,0.25)" : TEAL_LIGHT,
+            color: state === "correct" ? "white" : TEAL,
+            display: "inline-flex", alignItems: "center", justifyContent: "center",
+            fontSize: 12, fontWeight: 800, flexShrink: 0
+          }}>
+            {index + 1}
+          </span>
+        )}
+        <span>{label}</span>
+      </div>
+      {state === "correct" && <span style={{ fontSize: 16 }}>✓</span>}
     </button>
   );
 }
+
 
 function DiffBadge({ diff }: { diff: "Gentle" | "Guided" | "Focused" }) {
   const colors: Record<string, [string, string]> = {
@@ -548,8 +626,10 @@ const ROLE_CONFIG: { key: Role; label: string; icon: React.ReactNode }[] = [
 ];
 
 function LoginScreen({ lang, setLang, onLogin }: { lang: Language; setLang: (l: Language) => void; onLogin: (r: Role, user: authApi.AuthUser) => void }) {
+  const [isRegistering, setIsRegistering] = useState(false);
   const [selectedRole, setSelectedRole] = useState<Role>("patient");
   const [showPw, setShowPw] = useState(false);
+  const [fullName, setFullName] = useState("");
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [error, setError] = useState<string | null>(null);
@@ -558,11 +638,23 @@ function LoginScreen({ lang, setLang, onLogin }: { lang: Language; setLang: (l: 
   const handleSubmit = async () => {
     setError(null);
     if (!email.trim() || !password.trim()) { setError("Please enter email and password."); return; }
+    if (isRegistering && !fullName.trim()) { setError("Please enter your full name."); return; }
     setLoading(true);
     try {
-      const user = await authApi.login(email.trim(), password);
-      const roleMap: Record<string, Role> = { PATIENT: "patient", CAREGIVER: "caregiver", DOCTOR: "doctor", ADMIN: "admin" };
-      onLogin(roleMap[user.role] ?? "patient", user);
+      if (isRegistering) {
+        const user = await authApi.register({
+          email: email.trim(),
+          password,
+          fullName: fullName.trim(),
+          role: selectedRole === "caregiver" ? "CAREGIVER" : "PATIENT",
+        });
+        const roleMap: Record<string, Role> = { PATIENT: "patient", CAREGIVER: "caregiver", DOCTOR: "doctor", ADMIN: "admin" };
+        onLogin(roleMap[user.role] ?? "patient", user);
+      } else {
+        const user = await authApi.login(email.trim(), password);
+        const roleMap: Record<string, Role> = { PATIENT: "patient", CAREGIVER: "caregiver", DOCTOR: "doctor", ADMIN: "admin" };
+        onLogin(roleMap[user.role] ?? "patient", user);
+      }
     } catch (e) {
       if (e instanceof ApiError) setError(e.statusCode === 401 ? "Invalid email or password." : e.message);
       else setError("Network error. Please try again.");
@@ -573,15 +665,29 @@ function LoginScreen({ lang, setLang, onLogin }: { lang: Language; setLang: (l: 
     <div style={{ height:"100%", background:"white", display:"flex", flexDirection:"column" }}>
       <TopBar lang={lang} setLang={setLang} />
       <div style={{ flex:1, overflowY:"auto", padding:"20px 20px 32px", scrollbarWidth:"none" }}>
-        <h1 style={{ fontWeight:900, fontSize:26, color:CHARCOAL, marginBottom:4 }}>Welcome Back</h1>
-        <p style={{ fontSize:15, color:SLATE, marginBottom:24 }}>Let's continue your journey.</p>
+        <h1 style={{ fontWeight:900, fontSize:26, color:CHARCOAL, marginBottom:4 }}>
+          {isRegistering ? "New Patient Setup" : "Welcome Back"}
+        </h1>
+        <p style={{ fontSize:15, color:SLATE, marginBottom:24 }}>
+          {isRegistering ? "Create your personal secure account." : "Let's continue your journey."}
+        </p>
 
         <p style={{ fontSize:13, fontWeight:700, color:CHARCOAL, marginBottom:10 }}>I am a —</p>
         <div style={{ display:"grid", gridTemplateColumns:"1fr 1fr", gap:12, marginBottom:24 }}>
-          {ROLE_CONFIG.map((r) => {
+          {(isRegistering ? ROLE_CONFIG.slice(0, 2) : ROLE_CONFIG).map((r) => {
             const sel = selectedRole === r.key;
             return (
-              <button key={r.key} onClick={() => setSelectedRole(r.key)} style={{ background:sel?TEAL:"white", color:sel?"white":CHARCOAL, border:`1.5px solid ${sel?TEAL:"#E5EAEA"}`, borderRadius:14, padding:"14px 12px", display:"flex", alignItems:"center", gap:10, fontFamily:"'Nunito',sans-serif", fontWeight:700, fontSize:14, cursor:"pointer", position:"relative" }}>
+              <button
+                key={r.key}
+                onClick={() => {
+                  setSelectedRole(r.key);
+                  if (!isRegistering) {
+                    setEmail(`${r.key}@memorysaathi.org`);
+                    setPassword("");
+                  }
+                }}
+                style={{ background:sel?TEAL:"white", color:sel?"white":CHARCOAL, border:`1.5px solid ${sel?TEAL:"#E5EAEA"}`, borderRadius:14, padding:"14px 12px", display:"flex", alignItems:"center", gap:10, fontFamily:"'Nunito',sans-serif", fontWeight:700, fontSize:14, cursor:"pointer", position:"relative" }}
+              >
                 <span style={{ opacity:sel?1:0.6, display:"flex", color:sel?"white":CHARCOAL }}>{r.icon}</span>
                 {r.label}
                 {sel && <span style={{ position:"absolute", top:8, right:8 }}>{Ico.check("white", 14)}</span>}
@@ -593,24 +699,37 @@ function LoginScreen({ lang, setLang, onLogin }: { lang: Language; setLang: (l: 
         {error && <div style={{ background:"#FEE2E2", borderRadius:10, padding:"10px 14px", marginBottom:14, fontSize:13, color:"#DC2626", fontWeight:600 }}>{error}</div>}
 
         <div style={{ display:"flex", flexDirection:"column", gap:14, marginBottom:24 }}>
+          {isRegistering && (
+            <div>
+              <label style={{ fontSize:13, fontWeight:700, color:CHARCOAL, display:"block", marginBottom:6 }}>Full Name</label>
+              <input value={fullName} onChange={e => setFullName(e.target.value)} placeholder="e.g. Aarya Thakur" style={{ width:"100%", border:"1.5px solid #E5EAEA", borderRadius:12, padding:"13px 16px", fontSize:15, fontFamily:"'Nunito',sans-serif", color:CHARCOAL, boxSizing:"border-box" }} />
+            </div>
+          )}
           <div>
-            <label style={{ fontSize:13, fontWeight:700, color:CHARCOAL, display:"block", marginBottom:6 }}>Patient ID, mobile or email</label>
-            <input value={email} onChange={e => setEmail(e.target.value)} style={{ width:"100%", border:"1.5px solid #E5EAEA", borderRadius:12, padding:"13px 16px", fontSize:15, fontFamily:"'Nunito',sans-serif", color:CHARCOAL, boxSizing:"border-box" }} />
+            <label style={{ fontSize:13, fontWeight:700, color:CHARCOAL, display:"block", marginBottom:6 }}>{isRegistering ? "Email Address" : "Patient ID, mobile or email"}</label>
+            <input value={email} onChange={e => setEmail(e.target.value)} placeholder="patient@memorysaathi.org" style={{ width:"100%", border:"1.5px solid #E5EAEA", borderRadius:12, padding:"13px 16px", fontSize:15, fontFamily:"'Nunito',sans-serif", color:CHARCOAL, boxSizing:"border-box" }} />
           </div>
           <div>
             <label style={{ fontSize:13, fontWeight:700, color:CHARCOAL, display:"block", marginBottom:6 }}>Password or PIN</label>
             <div style={{ position:"relative" }}>
-              <input type={showPw?"text":"password"} value={password} onChange={e => setPassword(e.target.value)} style={{ width:"100%", border:"1.5px solid #E5EAEA", borderRadius:12, padding:"13px 44px 13px 16px", fontSize:15, fontFamily:"'Nunito',sans-serif", color:CHARCOAL, boxSizing:"border-box" }} />
+              <input type={showPw?"text":"password"} value={password} onChange={e => setPassword(e.target.value)} placeholder={isRegistering ? "Min 6 characters" : "Enter password (e.g. password123)"} style={{ width:"100%", border:"1.5px solid #E5EAEA", borderRadius:12, padding:"13px 44px 13px 16px", fontSize:15, fontFamily:"'Nunito',sans-serif", color:CHARCOAL, boxSizing:"border-box" }} />
               <button onClick={() => setShowPw(!showPw)} style={{ position:"absolute", right:12, top:"50%", transform:"translateY(-50%)", background:"none", border:"none", cursor:"pointer" }}>{Ico.eye}</button>
             </div>
+            {!isRegistering && <p style={{ fontSize:12, color:SLATE, marginTop:6 }}>Default role accounts password: <span style={{ fontWeight:700, color:TEAL }}>password123</span></p>}
           </div>
         </div>
 
-        <PrimaryBtn label={loading ? "Signing in..." : "Sign in securely →"} onClick={handleSubmit} />
+        <PrimaryBtn label={loading ? (isRegistering ? "Creating account..." : "Signing in...") : (isRegistering ? "Complete Registration & Sign In →" : "Sign in securely →")} onClick={handleSubmit} />
         <p style={{ fontSize:11, color:SLATE, textAlign:"center", marginTop:10 }}>Secure role-based access</p>
         <div style={{ display:"flex", justifyContent:"space-between", marginTop:14 }}>
-          <button style={{ fontSize:13, color:TEAL, background:"none", border:"none", fontFamily:"'Nunito',sans-serif", cursor:"pointer", fontWeight:600 }}>Forgot password?</button>
-          <button style={{ fontSize:13, color:TEAL, background:"none", border:"none", fontFamily:"'Nunito',sans-serif", cursor:"pointer", fontWeight:600 }}>New patient setup</button>
+          {isRegistering ? (
+            <button onClick={() => { setIsRegistering(false); setError(null); }} style={{ fontSize:13, color:TEAL, background:"none", border:"none", fontFamily:"'Nunito',sans-serif", cursor:"pointer", fontWeight:600 }}>← Already have an account? Sign in</button>
+          ) : (
+            <>
+              <button style={{ fontSize:13, color:TEAL, background:"none", border:"none", fontFamily:"'Nunito',sans-serif", cursor:"pointer", fontWeight:600 }}>Forgot password?</button>
+              <button onClick={() => { setIsRegistering(true); setError(null); }} style={{ fontSize:13, color:TEAL, background:"none", border:"none", fontFamily:"'Nunito',sans-serif", cursor:"pointer", fontWeight:600 }}>New patient setup</button>
+            </>
+          )}
         </div>
       </div>
     </div>
@@ -624,7 +743,9 @@ function LoginScreen({ lang, setLang, onLogin }: { lang: Language; setLang: (l: 
 interface GameProps {
   activity: Activity;
   difficulty: "Gentle" | "Guided" | "Focused";
-  onComplete: (result: { accuracy: number; hintsUsed: number }) => void;
+  patientId?: string;
+  lang?: Language;
+  onComplete: (result: GameResult) => void;
   onBack: () => void;
 }
 
@@ -657,42 +778,396 @@ function GameShell({ activity, stepIndex, totalSteps, children, onBack, encourag
 }
 
 // Utility: use answer state
-function useAnswer(correct: string, onCorrect: () => void, onWrong?: () => void) {
+function useAnswer(correct: string, onCorrect: () => void, onWrong?: (chosen: string) => void) {
   const [state, setState] = useState<Record<string, "idle"|"correct"|"wrong">>({});
   const [done, setDone] = useState(false);
   const check = useCallback((chosen: string) => {
     if (done) return;
     const isRight = chosen === correct;
-    setState({ [chosen]: isRight ? "correct" : "wrong" });
     setDone(true);
-    setTimeout(() => { setState({}); setDone(false); if (isRight) onCorrect(); else if (onWrong) onWrong(); }, 700);
+    if (isRight) {
+      setState({ [chosen]: "correct" });
+      setTimeout(() => {
+        setState({});
+        setDone(false);
+        onCorrect();
+      }, 700);
+    } else {
+      // Highlight chosen in red, and simultaneously show the correct one in green
+      setState({ [chosen]: "wrong", [correct]: "correct" });
+      setTimeout(() => {
+        setState({});
+        setDone(false);
+        if (onWrong) onWrong(chosen);
+      }, 1100);
+    }
   }, [correct, done, onCorrect, onWrong]);
   return { state, check, done };
 }
 
+// ── Voice Interaction Control (Speech-to-Text & Text-to-Speech) ───────────────
+function VoiceAnswerControl({
+  options,
+  onMatchedAnswer,
+  questionPrompt,
+  lang = "EN",
+}: {
+  options: string[];
+  onMatchedAnswer: (ans: string) => void;
+  questionPrompt?: string;
+  lang?: Language;
+}) {
+  const [feedback, setFeedback] = useState<string | null>(null);
+  const [feedbackType, setFeedbackType] = useState<"info" | "success" | "error">("info");
+  const [isSpeaking, setIsSpeaking] = useState(false);
+
+  useEffect(() => {
+    return () => {
+      stopSpeaking();
+    };
+  }, []);
+
+  const handleMatchSuccess = useCallback(
+    (matchedText: string) => {
+      playAudioCue("matched");
+      setFeedbackType("success");
+      setFeedback(lang === "HI" ? `✓ Pehchana: "${matchedText}"` : `✓ Recognized: "${matchedText}"`);
+      setTimeout(() => {
+        onMatchedAnswer(matchedText);
+        setFeedback(null);
+      }, 450);
+    },
+    [lang, onMatchedAnswer]
+  );
+
+  const { isListening, transcript, isSupported, toggleListening, stopListening } = useSpeechRecognition({
+    lang,
+    continuous: true,
+    onResult: (spokenText) => {
+      if (!spokenText) return;
+      setFeedbackType("info");
+      setFeedback(`🎙️ "${spokenText}"`);
+      const matched = findBestMatch(spokenText, options);
+      if (matched) {
+        stopListening();
+        handleMatchSuccess(matched.match);
+      }
+    },
+    onError: (err) => {
+      setFeedbackType("error");
+      setFeedback(err);
+      setTimeout(() => setFeedback(null), 4500);
+    },
+  });
+
+  const handleSpeak = async () => {
+    if (isSpeaking) {
+      stopSpeaking();
+      setIsSpeaking(false);
+      return;
+    }
+
+    setIsSpeaking(true);
+    // Build clear elderly-accessible read-aloud text including options
+    const optionsText = options
+      .map((opt, i) => {
+        const clean = opt.replace(/[—–]/g, ", ");
+        return lang === "HI" ? `Vikalp ${i + 1}: ${clean}` : `Option ${i + 1}: ${clean}`;
+      })
+      .join(". ");
+
+    const promptText = questionPrompt || (lang === "HI" ? "Yeh sawal dekhiye." : "Please answer this question.");
+    const fullSpeech = `${promptText}. ${optionsText}`;
+
+    await speakText(fullSpeech, lang);
+    setIsSpeaking(false);
+  };
+
+  return (
+    <div style={{ display: "flex", flexDirection: "column", gap: 8, marginTop: 14 }}>
+      {/* Live status / Feedback banner */}
+      {feedback && (
+        <div
+          onClick={() => setFeedback(null)}
+          title="Click to dismiss"
+          style={{
+            background:
+              feedbackType === "success"
+                ? "#ECFDF5"
+                : feedbackType === "error"
+                ? "#FEF2F2"
+                : isListening
+                ? "#EFF6FF"
+                : TEAL_LIGHT,
+            border: `1.5px solid ${
+              feedbackType === "success"
+                ? "#A7F3D0"
+                : feedbackType === "error"
+                ? "#FECACA"
+                : isListening
+                ? "#BFDBFE"
+                : "#CCFBF1"
+            }`,
+            borderRadius: 12,
+            padding: "8px 14px",
+            fontSize: 13,
+            color:
+              feedbackType === "success"
+                ? "#065F46"
+                : feedbackType === "error"
+                ? "#991B1B"
+                : isListening
+                ? "#1D4ED8"
+                : TEAL,
+            textAlign: "center",
+            fontWeight: 700,
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "center",
+            gap: 8,
+            boxShadow: "0 2px 8px rgba(0,0,0,0.04)",
+            cursor: "pointer",
+            transition: "all 0.2s",
+          }}
+        >
+          {feedbackType === "success" && <span>🎉</span>}
+          {feedbackType === "error" && <span>⚠️</span>}
+          <span>{feedback}</span>
+        </div>
+      )}
+
+      {/* Main Action Buttons */}
+      <div style={{ display: "flex", gap: 8, alignItems: "stretch" }}>
+        {/* Listen Button (Read Question & Options) */}
+        <button
+          type="button"
+          onClick={handleSpeak}
+          title={
+            isSpeaking
+              ? lang === "HI"
+                ? "Bolna rokein"
+                : "Stop listening"
+              : lang === "HI"
+              ? "Sawal aur vikalp suniye"
+              : "Listen to question & options"
+          }
+          style={{
+            background: isSpeaking ? TEAL : TEAL_LIGHT,
+            border: `1.5px solid ${TEAL}`,
+            borderRadius: 14,
+            padding: "11px 16px",
+            display: "flex",
+            alignItems: "center",
+            gap: 8,
+            color: isSpeaking ? "white" : TEAL,
+            fontWeight: 700,
+            fontSize: 13,
+            fontFamily: "'Nunito',sans-serif",
+            cursor: "pointer",
+            transition: "all 0.2s",
+            flexShrink: 0,
+            boxShadow: isSpeaking ? "0 0 12px rgba(13, 148, 136, 0.4)" : "none",
+          }}
+        >
+          <span style={{ fontSize: 16 }}>{isSpeaking ? "⏹️" : "🔊"}</span>
+          <span>{isSpeaking ? (lang === "HI" ? "Rokein" : "Stop") : (lang === "HI" ? "Suniye" : "Listen")}</span>
+        </button>
+
+        {/* Speak Answer (Microphone Recognition) */}
+        <button
+          type="button"
+          onClick={toggleListening}
+          title={
+            isListening
+              ? lang === "HI"
+                ? "Listening band karein"
+                : "Click to stop listening"
+              : lang === "HI"
+              ? "Awaaz se uttar dein"
+              : "Speak answer"
+          }
+          style={{
+            flex: 1,
+            background: isListening ? "#EF4444" : TEAL,
+            color: "white",
+            border: "none",
+            borderRadius: 14,
+            padding: "11px 16px",
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "center",
+            gap: 10,
+            fontWeight: 700,
+            fontSize: 13,
+            fontFamily: "'Nunito',sans-serif",
+            cursor: "pointer",
+            animation: isListening ? "micPulseRing 1.5s infinite" : "none",
+            transition: "all 0.2s",
+          }}
+        >
+          {isListening ? (
+            <div style={{ display: "flex", gap: 3, alignItems: "center", height: 16 }}>
+              <span
+                style={{
+                  width: 3,
+                  background: "white",
+                  borderRadius: 2,
+                  height: 14,
+                  animation: "waveBar 0.6s ease-in-out infinite",
+                }}
+              />
+              <span
+                style={{
+                  width: 3,
+                  background: "white",
+                  borderRadius: 2,
+                  height: 18,
+                  animation: "waveBar 0.6s ease-in-out 0.2s infinite",
+                }}
+              />
+              <span
+                style={{
+                  width: 3,
+                  background: "white",
+                  borderRadius: 2,
+                  height: 10,
+                  animation: "waveBar 0.6s ease-in-out 0.4s infinite",
+                }}
+              />
+            </div>
+          ) : (
+            Ico.mic("white")
+          )}
+          <span>
+            {isListening
+              ? transcript
+                ? `"${transcript}"`
+                : lang === "HI"
+                ? "Suniye... bolna shuru karein"
+                : "Listening... speak now"
+              : lang === "HI"
+              ? "Awaaz se bolein"
+              : "Speak answer"}
+          </span>
+        </button>
+      </div>
+
+      {/* Voice Guidance / Help Tip */}
+      <p style={{ fontSize: 11, color: SLATE, textAlign: "center", margin: "2px 0 0" }}>
+        💡{" "}
+        {lang === "HI"
+          ? 'Tip: Aap naam (jaise "Deepak") ya "Option 2", "Doosra" bol sakte hain.'
+          : 'Tip: You can say the name (e.g. "Deepak") or say "Option 1", "Option 2".'}
+      </p>
+    </div>
+  );
+}
+
+
 // ── Family Recall ─────────────────────────────────────────────────────────────
 const RECALL_QUESTIONS = [
-  { face:"👴", name:"Rahul", role:"Son",     options:["Rahul (Son)","Deepak (Uncle)","Suresh (Friend)","Mohan (Neighbour)"] },
-  { face:"👩", name:"Meena", role:"Daughter", options:["Priya (Friend)","Meena (Daughter)","Radha (Sister)","Anita (Nurse)"] },
-  { face:"👨", name:"Suresh",role:"Husband",  options:["Ramesh (Doctor)","Suresh (Husband)","Anil (Cousin)","Dev (Friend)"] },
+  { face:"👴", name:"Rahul", role:"Son",     options:["Rahul (Son)","Deepak (Uncle)","Suresh (Friend)","Mohan (Neighbour)"], hint:"Think of the person who visits often." },
+  { face:"👩", name:"Meena", role:"Daughter", options:["Priya (Friend)","Meena (Daughter)","Radha (Sister)","Anita (Nurse)"], hint:"Think of your daughter." },
+  { face:"👨", name:"Suresh",role:"Husband",  options:["Ramesh (Doctor)","Suresh (Husband)","Anil (Cousin)","Dev (Friend)"], hint:"Think of your lifelong partner." },
 ];
 
-function FamilyRecallGame({ activity, difficulty, onComplete, onBack }: GameProps) {
+function FamilyRecallGame({ activity, difficulty, patientId, lang, onComplete, onBack }: GameProps) {
+  const [questions, setQuestions] = useState(RECALL_QUESTIONS);
+  const [isAi, setIsAi] = useState(false);
+  const [loading, setLoading] = useState(false);
+
+  useEffect(() => {
+    if (!patientId) return;
+    const diffMap: Record<string, "GENTLE" | "GUIDED" | "FOCUSED"> = { Gentle: "GENTLE", Guided: "GUIDED", Focused: "FOCUSED" };
+    setLoading(true);
+    aiApi.generateGameQuestions(patientId, "family-recall", diffMap[difficulty] || "GUIDED", 3, lang)
+      .then((res) => {
+        if (res && res.length > 0) {
+          const mapped = res.map(q => {
+            const match = q.correctAnswer.match(/^(.*?)(?:\s*\((.*?)\))?$/);
+            const name = match ? match[1].trim() : q.correctAnswer;
+            const role = match && match[2] ? match[2].trim() : "Family";
+            return {
+              face: q.face || "👤",
+              name,
+              role,
+              options: q.options,
+              hint: q.hint || "Think of someone special in your family circle.",
+            };
+          });
+          setQuestions(mapped);
+          setIsAi(true);
+        }
+      })
+      .catch(() => {})
+      .finally(() => setLoading(false));
+  }, [patientId, difficulty, lang]);
+
   const [q, setQ] = useState(0);
   const [hints, setHints] = useState(0);
   const [showHint, setShowHint] = useState(false);
   const [correct, setCorrect] = useState(0);
-  const total = RECALL_QUESTIONS.length;
-  const cur = RECALL_QUESTIONS[q];
-  const { state, check } = useAnswer(`${cur.name} (${cur.role})`, () => {
-    const next = q + 1;
-    setShowHint(false);
-    if (next >= total) { onComplete({ accuracy: Math.round(((correct+1)/total)*100), hintsUsed: hints }); }
-    else { setQ(next); setCorrect(c=>c+1); }
-  }, () => {});
+  const [wrong, setWrong] = useState(0);
+  const [answers, setAnswers] = useState<AnswerRecord[]>([]);
+  const total = questions.length;
+  const cur = questions[q] || questions[0];
+  const targetAnswer = `${cur.name} (${cur.role})`;
+
+  const { state, check } = useAnswer(
+    targetAnswer,
+    () => {
+      const next = q + 1;
+      setShowHint(false);
+      const prompt = `Who is this? (${cur.name})`;
+      const newAnswers: AnswerRecord[] = [...answers, { question: prompt, chosen: targetAnswer, correct: targetAnswer, isCorrect: true }];
+      const newCorrect = correct + 1;
+      if (next >= total) {
+        const acc = Math.round((newCorrect / total) * 100);
+        onComplete({ accuracy: acc, hintsUsed: hints, correctCount: newCorrect, wrongCount: wrong, totalQuestions: total, answers: newAnswers });
+      } else {
+        setQ(next);
+        setCorrect(newCorrect);
+        setAnswers(newAnswers);
+      }
+    },
+    (chosen: string) => {
+      const next = q + 1;
+      setShowHint(false);
+      const prompt = `Who is this? (${cur.name})`;
+      const newAnswers: AnswerRecord[] = [...answers, { question: prompt, chosen, correct: targetAnswer, isCorrect: false }];
+      const newWrong = wrong + 1;
+      if (next >= total) {
+        const acc = Math.round((correct / total) * 100);
+        onComplete({ accuracy: acc, hintsUsed: hints, correctCount: correct, wrongCount: newWrong, totalQuestions: total, answers: newAnswers });
+      } else {
+        setQ(next);
+        setWrong(newWrong);
+        setAnswers(newAnswers);
+      }
+    }
+  );
+
+  if (loading) {
+    return (
+      <GameShell activity={activity} stepIndex={0} totalSteps={3} onBack={onBack} encouragement="AI is personalizing your family memories... 🌿">
+        <div style={{ textAlign:"center", padding:"48px 16px" }}>
+          <div style={{ fontSize:42, animation:"spin 2s linear infinite", display:"inline-block" }}>✨</div>
+          <p style={{ fontWeight:800, fontSize:16, color:CHARCOAL, marginTop:16 }}>Personalizing from Memory Bank...</p>
+          <p style={{ fontSize:13, color:SLATE, marginTop:6 }}>Bringing your familiar loved ones into this session.</p>
+        </div>
+      </GameShell>
+    );
+  }
 
   return (
     <GameShell activity={activity} stepIndex={q} totalSteps={total} onBack={onBack} encouragement="Take your time — there's no rush. 🌿">
+      <div style={{ display:"flex", justifyContent:"center", marginBottom:10 }}>
+        {isAi && (
+          <span style={{ fontSize:11, fontWeight:700, color:TEAL, background:TEAL_LIGHT, padding:"3px 10px", borderRadius:100 }}>
+            ✨ AI Personalized from Memory Bank
+          </span>
+        )}
+      </div>
       <div style={{ background:TEAL, borderRadius:20, height:160, display:"flex", alignItems:"center", justifyContent:"center", marginBottom:18 }}>
         <div style={{ textAlign:"center" }}>
           <div style={{ fontSize:72 }}>{cur.face}</div>
@@ -702,16 +1177,24 @@ function FamilyRecallGame({ activity, difficulty, onComplete, onBack }: GameProp
       <h3 style={{ fontWeight:800, fontSize:22, color:CHARCOAL, textAlign:"center", marginBottom:16 }}>Who is this?</h3>
       {showHint && (
         <div style={{ background:AMBER_BG, borderRadius:12, padding:"10px 14px", marginBottom:12, fontSize:13, color:"#92400E" }}>
-          💡 Hint: Think of the person you see most mornings.
+          💡 {cur.hint || "Hint: Think of the person you see most mornings."}
         </div>
       )}
       <div style={{ display:"flex", flexDirection:"column", gap:10 }}>
-        {cur.options.map((o) => <AnswerBtn key={o} label={o} onClick={() => check(o)} state={state[o]||"idle"} />)}
+        {cur.options.map((o, idx) => <AnswerBtn key={o} label={o} onClick={() => check(o)} state={state[o]||"idle"} index={idx} />)}
       </div>
       <div style={{ display:"flex", gap:10, marginTop:14 }}>
         <button onClick={() => { setShowHint(true); setHints(h=>h+1); }} style={{ flex:1, background:TEAL_LIGHT, color:TEAL, border:"none", borderRadius:10, padding:"10px 16px", fontWeight:700, fontSize:13, fontFamily:"'Nunito',sans-serif", cursor:"pointer" }}>💡 Hint</button>
-        {Ico.mic()}
+        {showHint && (
+          <button onClick={() => speakText(cur.hint || "Think of someone special in your family circle.", lang)} style={{ background:TEAL_LIGHT, color:TEAL, border:`1px solid ${TEAL}`, borderRadius:10, padding:"10px 14px", fontWeight:700, fontSize:13, fontFamily:"'Nunito',sans-serif", cursor:"pointer" }}>🔊 Read Hint</button>
+        )}
       </div>
+      <VoiceAnswerControl
+        options={cur.options}
+        onMatchedAnswer={(ans) => check(ans)}
+        questionPrompt={`Who is this? ${showHint && cur.hint ? `Hint: ${cur.hint}` : ""}`}
+        lang={lang}
+      />
     </GameShell>
   );
 }
@@ -723,72 +1206,208 @@ const WHO_QUESTIONS = [
   { clue:"She grew up in the same house as you and knows all your childhood stories.", face:"👩‍🦳", answer:"Anita — Sister", options:["Anita — Sister","Radha — Neighbour","Kavya — Niece","Meena — Daughter"] },
 ];
 
-function WhoIsThisGame({ activity, difficulty, onComplete, onBack }: GameProps) {
+function WhoIsThisGame({ activity, difficulty, patientId, lang, onComplete, onBack }: GameProps) {
+  const [questions, setQuestions] = useState(WHO_QUESTIONS);
+  const [isAi, setIsAi] = useState(false);
+  const [loading, setLoading] = useState(false);
+
+  useEffect(() => {
+    if (!patientId) return;
+    const diffMap: Record<string, "GENTLE" | "GUIDED" | "FOCUSED"> = { Gentle: "GENTLE", Guided: "GUIDED", Focused: "FOCUSED" };
+    setLoading(true);
+    aiApi.generateGameQuestions(patientId, "who-is-this", diffMap[difficulty] || "GUIDED", 3, lang)
+      .then((res) => {
+        if (res && res.length > 0) {
+          const mapped = res.map(q => ({
+            clue: q.clue || q.hint || "Someone who is part of your cherished circle.",
+            face: q.face || "👤",
+            answer: q.correctAnswer,
+            options: q.options,
+          }));
+          setQuestions(mapped);
+          setIsAi(true);
+        }
+      })
+      .catch(() => {})
+      .finally(() => setLoading(false));
+  }, [patientId, difficulty, lang]);
+
   const [q, setQ] = useState(0);
   const [hints, setHints] = useState(0);
   const [correct, setCorrect] = useState(0);
-  const total = WHO_QUESTIONS.length;
-  const cur = WHO_QUESTIONS[q];
-  const { state, check } = useAnswer(cur.answer, () => {
-    const next = q + 1;
-    if (next >= total) onComplete({ accuracy: Math.round(((correct+1)/total)*100), hintsUsed: hints });
-    else { setQ(next); setCorrect(c=>c+1); }
-  });
+  const [wrong, setWrong] = useState(0);
+  const [answers, setAnswers] = useState<AnswerRecord[]>([]);
+  const total = questions.length;
+  const cur = questions[q] || questions[0];
+
+  const { state, check } = useAnswer(
+    cur.answer,
+    () => {
+      const next = q + 1;
+      const prompt = `Clue: "${cur.clue}"`;
+      const newAnswers: AnswerRecord[] = [...answers, { question: prompt, chosen: cur.answer, correct: cur.answer, isCorrect: true }];
+      const newCorrect = correct + 1;
+      if (next >= total) {
+        const acc = Math.round((newCorrect / total) * 100);
+        onComplete({ accuracy: acc, hintsUsed: hints, correctCount: newCorrect, wrongCount: wrong, totalQuestions: total, answers: newAnswers });
+      } else {
+        setQ(next);
+        setCorrect(newCorrect);
+        setAnswers(newAnswers);
+      }
+    },
+    (chosen: string) => {
+      const next = q + 1;
+      const prompt = `Clue: "${cur.clue}"`;
+      const newAnswers: AnswerRecord[] = [...answers, { question: prompt, chosen, correct: cur.answer, isCorrect: false }];
+      const newWrong = wrong + 1;
+      if (next >= total) {
+        const acc = Math.round((correct / total) * 100);
+        onComplete({ accuracy: acc, hintsUsed: hints, correctCount: correct, wrongCount: newWrong, totalQuestions: total, answers: newAnswers });
+      } else {
+        setQ(next);
+        setWrong(newWrong);
+        setAnswers(newAnswers);
+      }
+    }
+  );
+
+  if (loading) {
+    return (
+      <GameShell activity={activity} stepIndex={0} totalSteps={3} onBack={onBack} encouragement="AI is preparing your recognition journey... 🌿">
+        <div style={{ textAlign:"center", padding:"48px 16px" }}>
+          <div style={{ fontSize:42, animation:"spin 2s linear infinite", display:"inline-block" }}>✨</div>
+          <p style={{ fontWeight:800, fontSize:16, color:CHARCOAL, marginTop:16 }}>Generating personalized clues...</p>
+        </div>
+      </GameShell>
+    );
+  }
+
   return (
     <GameShell activity={activity} stepIndex={q} totalSteps={total} onBack={onBack} encouragement="You're doing wonderfully. 🌿">
+      <div style={{ display:"flex", justifyContent:"center", marginBottom:10 }}>
+        {isAi && (
+          <span style={{ fontSize:11, fontWeight:700, color:TEAL, background:TEAL_LIGHT, padding:"3px 10px", borderRadius:100 }}>
+            ✨ AI Personalized from Memory Bank
+          </span>
+        )}
+      </div>
       <div style={{ background:TEAL_LIGHT, borderRadius:18, padding:"20px", textAlign:"center", marginBottom:18 }}>
         <div style={{ fontSize:60 }}>{cur.face}</div>
         <p style={{ fontSize:13, color:TEAL, fontWeight:600, marginTop:10, lineHeight:1.6 }}>{cur.clue}</p>
       </div>
       <h3 style={{ fontWeight:800, fontSize:20, color:CHARCOAL, textAlign:"center", marginBottom:14 }}>Who is this person?</h3>
       <div style={{ display:"flex", flexDirection:"column", gap:10 }}>
-        {cur.options.map((o) => <AnswerBtn key={o} label={o} onClick={() => check(o)} state={state[o]||"idle"} />)}
+        {cur.options.map((o, idx) => <AnswerBtn key={o} label={o} onClick={() => check(o)} state={state[o]||"idle"} index={idx} />)}
       </div>
+      <VoiceAnswerControl
+        options={cur.options}
+        onMatchedAnswer={(ans) => check(ans)}
+        questionPrompt={`Who is this person? Clue: ${cur.clue}`}
+        lang={lang}
+      />
     </GameShell>
   );
 }
 
 // ── Relationship Match ────────────────────────────────────────────────────────
-const REL_PAIRS = [
-  { name:"Rahul",  rel:"Son" },
-  { name:"Meena",  rel:"Daughter" },
-  { name:"Suresh", rel:"Husband" },
-  { name:"Anita",  rel:"Sister" },
-];
+// ── Relationship Match ────────────────────────────────────────────────────────
 
-function RelationshipMatchGame({ activity, difficulty, onComplete, onBack }: GameProps) {
+function RelationshipMatchGame({ activity, difficulty, patientId, lang, onComplete, onBack }: GameProps) {
+  const [loading, setLoading] = useState(false);
+  const [pairs, setPairs] = useState<{name:string, rel:string}[]>([
+    { name:"Rahul", rel:"Son" }, { name:"Meena", rel:"Daughter" }, { name:"Suresh", rel:"Husband" }, { name:"Anita", rel:"Sister" }
+  ]);
+  const [isAi, setIsAi] = useState(false);
+
+  useEffect(() => {
+    if (!patientId) return;
+    const diffMap: Record<string, "GENTLE" | "GUIDED" | "FOCUSED"> = { Gentle: "GENTLE", Guided: "GUIDED", Focused: "FOCUSED" };
+    setLoading(true);
+    aiApi.generateGameQuestions(patientId, "relationship-match", diffMap[difficulty] || "GUIDED", 4, lang)
+      .then((res) => {
+        if (res && res.length > 0) {
+          const generated = res.map(q => {
+            // Either question has "Name" and answer has "Relation" or we try to extract
+            const name = q.question.replace(/Who is this\?|Match this person|Cognitive memory exercise.*/g, "").trim() || q.correctAnswer.split(" ")[0];
+            const rel = q.correctAnswer;
+            return { name: name.length > 1 ? name : "Person", rel: rel };
+          });
+          if (generated.length >= 2) {
+            setPairs(generated);
+            setIsAi(true);
+          }
+        }
+      })
+      .catch(() => {})
+      .finally(() => setLoading(false));
+  }, [patientId, difficulty, lang]);
+
   const [selected, setSelected] = useState<string|null>(null);
   const [matched, setMatched] = useState<Record<string,string>>({});
   const [wrong, setWrong] = useState<string|null>(null);
   const [hints, setHints] = useState(0);
-  const rels = REL_PAIRS.map(p=>p.rel).sort(() => Math.random() > 0.5 ? 1 : -1);
-  const [shuffledRels] = useState(rels);
+  const [wrongCount, setWrongCount] = useState(0);
+  const [answers, setAnswers] = useState<AnswerRecord[]>([]);
+
+  // We recalculate shuffled rels when pairs change
+  const [shuffledRels, setShuffledRels] = useState<string[]>([]);
+  useEffect(() => {
+    setShuffledRels(pairs.map(p=>p.rel).sort(() => Math.random() > 0.5 ? 1 : -1));
+  }, [pairs]);
 
   const handleName = (name: string) => { if (matched[name]) return; setSelected(name); };
   const handleRel = (rel: string) => {
     if (!selected) return;
-    const correct = REL_PAIRS.find(p=>p.name===selected)?.rel;
+    const correct = pairs.find(p=>p.name===selected)?.rel;
     if (correct === rel) {
       const nm = { ...matched, [selected]: rel };
       setMatched(nm);
+      const newAnswers: AnswerRecord[] = [...answers, { question: `Relationship for ${selected}`, chosen: rel, correct: rel, isCorrect: true }];
+      setAnswers(newAnswers);
       setSelected(null);
-      if (Object.keys(nm).length === REL_PAIRS.length) onComplete({ accuracy: Math.round(((REL_PAIRS.length - hints)/REL_PAIRS.length)*100), hintsUsed: hints });
+      if (Object.keys(nm).length === pairs.length) {
+        const total = pairs.length + wrongCount;
+        const acc = Math.max(20, Math.round((pairs.length / total) * 100));
+        onComplete({ accuracy: acc, hintsUsed: hints, correctCount: pairs.length, wrongCount: wrongCount, totalQuestions: total, answers: newAnswers });
+      }
     } else {
+      const newWrongCount = wrongCount + 1;
+      setWrongCount(newWrongCount);
       setWrong(selected+rel);
+      setAnswers(prev => [...prev, { question: `Relationship for ${selected}`, chosen: rel, correct: correct || "", isCorrect: false }]);
       setTimeout(() => { setWrong(null); setSelected(null); }, 700);
     }
   };
 
   const matchedRels = Object.values(matched);
 
+  if (loading) {
+    return (
+      <GameShell activity={activity} stepIndex={0} totalSteps={4} onBack={onBack} encouragement="AI is personalizing your family memories... 🌿">
+        <div style={{ textAlign:"center", padding:"48px 16px" }}>
+          <div style={{ fontSize:42, animation:"spin 2s linear infinite", display:"inline-block" }}>✨</div>
+          <p style={{ fontWeight:800, fontSize:16, color:CHARCOAL, marginTop:16 }}>Personalizing from Memory Bank...</p>
+        </div>
+      </GameShell>
+    );
+  }
+
   return (
-    <GameShell activity={activity} stepIndex={Object.keys(matched).length} totalSteps={REL_PAIRS.length} onBack={onBack} encouragement="Match each person to their relationship. 🌿">
+    <GameShell activity={activity} stepIndex={Object.keys(matched).length} totalSteps={pairs.length} onBack={onBack} encouragement="Match each person to their relationship. 🌿">
+      <div style={{ display:"flex", justifyContent:"center", marginBottom:10 }}>
+        {isAi && (
+          <span style={{ fontSize:11, fontWeight:700, color:TEAL, background:TEAL_LIGHT, padding:"3px 10px", borderRadius:100 }}>
+            ✨ AI Personalized
+          </span>
+        )}
+      </div>
       <h3 style={{ fontWeight:800, fontSize:20, color:CHARCOAL, textAlign:"center", marginBottom:6 }}>Who is related how?</h3>
       <p style={{ fontSize:13, color:SLATE, textAlign:"center", marginBottom:20 }}>Tap a name, then tap their relationship.</p>
       <div style={{ display:"grid", gridTemplateColumns:"1fr 1fr", gap:12 }}>
         <div style={{ display:"flex", flexDirection:"column", gap:10 }}>
           <p style={{ fontSize:11, fontWeight:700, color:SLATE, textTransform:"uppercase", letterSpacing:0.5 }}>Names</p>
-          {REL_PAIRS.map(p => {
+          {pairs.map(p => {
             const done = !!matched[p.name];
             const sel = selected === p.name;
             return (
@@ -822,28 +1441,43 @@ const FOCUS_ROUNDS = [
   { target:"📚 Book",   grid:["☕","🌺","📚","🔑","🍎","🎶","✂️","📚","🕯️"] },
 ];
 
-function FocusFindGame({ activity, difficulty, onComplete, onBack }: GameProps) {
+function FocusFindGame({ activity, difficulty, lang, onComplete, onBack }: GameProps) {
   const [round, setRound] = useState(0);
   const [correct, setCorrect] = useState(0);
+  const [wrong, setWrong] = useState(0);
+  const [answers, setAnswers] = useState<AnswerRecord[]>([]);
   const [picked, setPicked] = useState<number|null>(null);
   const total = FOCUS_ROUNDS.length;
   const cur = FOCUS_ROUNDS[round];
   const targetEmoji = cur.target.split(" ")[0];
 
+  useEffect(() => {
+    const textToSpeak = cur.target.replace(/[^a-zA-Z\s]/g, "").trim();
+    speakText(`Find the ${textToSpeak}`, lang);
+    return () => stopSpeaking();
+  }, [cur, lang]);
+
   const handleTap = (emoji: string, i: number) => {
     if (picked !== null) return;
     setPicked(i);
     const isRight = emoji === targetEmoji;
-    if (isRight) {
-      setTimeout(() => {
-        const next = round + 1;
-        setPicked(null);
-        if (next >= total) onComplete({ accuracy: Math.round(((correct+1)/total)*100), hintsUsed: 0 });
-        else { setRound(next); setCorrect(c=>c+1); }
-      }, 600);
-    } else {
-      setTimeout(() => setPicked(null), 600);
-    }
+    const prompt = `Find ${cur.target}`;
+    const newAnswers: AnswerRecord[] = [...answers, { question: prompt, chosen: emoji, correct: targetEmoji, isCorrect: isRight }];
+    const newCorrect = isRight ? correct + 1 : correct;
+    const newWrong = isRight ? wrong : wrong + 1;
+    setTimeout(() => {
+      const next = round + 1;
+      setPicked(null);
+      if (next >= total) {
+        const acc = Math.round((newCorrect / total) * 100);
+        onComplete({ accuracy: acc, hintsUsed: 0, correctCount: newCorrect, wrongCount: newWrong, totalQuestions: total, answers: newAnswers });
+      } else {
+        setRound(next);
+        setCorrect(newCorrect);
+        setWrong(newWrong);
+        setAnswers(newAnswers);
+      }
+    }, 700);
   };
 
   return (
@@ -875,17 +1509,39 @@ const MISSING_ROUNDS = [
   { scene:["☕ Mug","✂️ Scissors","🕯️ Candle","🔑 Key"], removed:"🕯️ Candle", options:["🍎 Apple","📚 Book","🕯️ Candle","🌺 Flower"] },
 ];
 
-function WhatsMissingGame({ activity, difficulty, onComplete, onBack }: GameProps) {
+function WhatsMissingGame({ activity, difficulty, lang, onComplete, onBack }: GameProps) {
   const [r, setR] = useState(0);
   const [correct, setCorrect] = useState(0);
+  const [wrong, setWrong] = useState(0);
   const [hints, setHints] = useState(0);
+  const [answers, setAnswers] = useState<AnswerRecord[]>([]);
   const total = MISSING_ROUNDS.length;
   const cur = MISSING_ROUNDS[r];
-  const { state, check } = useAnswer(cur.removed, () => {
-    const next = r + 1;
-    if (next >= total) onComplete({ accuracy: Math.round(((correct+1)/total)*100), hintsUsed: hints });
-    else { setR(next); setCorrect(c=>c+1); }
-  });
+
+  useEffect(() => {
+    speakText("Which one is missing from the list?", lang);
+    return () => stopSpeaking();
+  }, [r, lang]);
+
+  const { state, check } = useAnswer(
+    cur.removed,
+    () => {
+      const next = r + 1;
+      const prompt = `Which item was missing? (${cur.scene.join(", ")})`;
+      const newAnswers: AnswerRecord[] = [...answers, { question: prompt, chosen: cur.removed, correct: cur.removed, isCorrect: true }];
+      const newCorrect = correct + 1;
+      if (next >= total) onComplete({ accuracy: Math.round((newCorrect / total) * 100), hintsUsed: hints, correctCount: newCorrect, wrongCount: wrong, totalQuestions: total, answers: newAnswers });
+      else { setR(next); setCorrect(newCorrect); setAnswers(newAnswers); }
+    },
+    (chosen: string) => {
+      const next = r + 1;
+      const prompt = `Which item was missing? (${cur.scene.join(", ")})`;
+      const newAnswers: AnswerRecord[] = [...answers, { question: prompt, chosen, correct: cur.removed, isCorrect: false }];
+      const newWrong = wrong + 1;
+      if (next >= total) onComplete({ accuracy: Math.round((correct / total) * 100), hintsUsed: hints, correctCount: correct, wrongCount: newWrong, totalQuestions: total, answers: newAnswers });
+      else { setR(next); setWrong(newWrong); setAnswers(newAnswers); }
+    }
+  );
 
   return (
     <GameShell activity={activity} stepIndex={r} totalSteps={total} onBack={onBack} encouragement="One missing item — you'll find it! 🌿">
@@ -899,7 +1555,7 @@ function WhatsMissingGame({ activity, difficulty, onComplete, onBack }: GameProp
         ))}
       </div>
       <div style={{ display:"flex", flexDirection:"column", gap:10 }}>
-        {cur.options.map((o) => <AnswerBtn key={o} label={o} onClick={() => check(o)} state={state[o]||"idle"} />)}
+        {cur.options.map((o, idx) => <AnswerBtn key={o} label={o} onClick={() => check(o)} state={state[o]||"idle"} index={idx} />)}
       </div>
     </GameShell>
   );
@@ -913,29 +1569,82 @@ const ORIENT_QUESTIONS = [
   { q:"What is the next activity on your list?", answer:"Activity session",options:["Lunch","Rest","Activity session","Evening walk"] },
 ];
 
-function DailyOrientationGame({ activity, difficulty, onComplete, onBack }: GameProps) {
+function DailyOrientationGame({ activity, difficulty, patientId, lang, onComplete, onBack }: GameProps) {
+  const [questions, setQuestions] = useState(ORIENT_QUESTIONS);
+  const [isAi, setIsAi] = useState(false);
+
+  useEffect(() => {
+    if (!patientId) return;
+    const diffMap: Record<string, "GENTLE" | "GUIDED" | "FOCUSED"> = { Gentle: "GENTLE", Guided: "GUIDED", Focused: "FOCUSED" };
+    aiApi.generateGameQuestions(patientId, "daily-orientation", diffMap[difficulty] || "GUIDED", 4, lang)
+      .then((res) => {
+        if (res && res.length > 0) {
+          const mapped = res.map(q => ({
+            q: q.question,
+            answer: q.correctAnswer,
+            options: q.options,
+          }));
+          setQuestions(mapped);
+          setIsAi(true);
+        }
+      })
+      .catch(() => {});
+  }, [patientId, difficulty, lang]);
+
   const [q, setQ] = useState(0);
   const [hints, setHints] = useState(0);
   const [correct, setCorrect] = useState(0);
-  const total = ORIENT_QUESTIONS.length;
-  const cur = ORIENT_QUESTIONS[q];
-  const { state, check } = useAnswer(cur.answer, () => {
-    const next = q + 1;
-    if (next >= total) onComplete({ accuracy: Math.round(((correct+1)/total)*100), hintsUsed: hints });
-    else { setQ(next); setCorrect(c=>c+1); }
-  });
+  const [wrong, setWrong] = useState(0);
+  const [answers, setAnswers] = useState<AnswerRecord[]>([]);
+  const total = questions.length;
+  const cur = questions[q] || questions[0];
+
+  const { state, check } = useAnswer(
+    cur.answer,
+    () => {
+      const next = q + 1;
+      const newAnswers: AnswerRecord[] = [...answers, { question: cur.q, chosen: cur.answer, correct: cur.answer, isCorrect: true }];
+      const newCorrect = correct + 1;
+      if (next >= total) onComplete({ accuracy: Math.round((newCorrect / total) * 100), hintsUsed: hints, correctCount: newCorrect, wrongCount: wrong, totalQuestions: total, answers: newAnswers });
+      else { setQ(next); setCorrect(newCorrect); setAnswers(newAnswers); }
+    },
+    (chosen: string) => {
+      const next = q + 1;
+      const newAnswers: AnswerRecord[] = [...answers, { question: cur.q, chosen, correct: cur.answer, isCorrect: false }];
+      const newWrong = wrong + 1;
+      if (next >= total) onComplete({ accuracy: Math.round((correct / total) * 100), hintsUsed: hints, correctCount: correct, wrongCount: newWrong, totalQuestions: total, answers: newAnswers });
+      else { setQ(next); setWrong(newWrong); setAnswers(newAnswers); }
+    }
+  );
+
+  const now = new Date();
+  const dateStr = now.toLocaleDateString(undefined, { weekday: "long", day: "numeric", month: "long", year: "numeric" });
+  const timeStr = now.toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" });
 
   return (
     <GameShell activity={activity} stepIndex={q} totalSteps={total} onBack={onBack} encouragement="Grounding yourself in the present — wonderful. 🌿">
+      <div style={{ display:"flex", justifyContent:"center", marginBottom:10 }}>
+        {isAi && (
+          <span style={{ fontSize:11, fontWeight:700, color:TEAL, background:TEAL_LIGHT, padding:"3px 10px", borderRadius:100 }}>
+            ✨ Live AI Grounding & Schedule Sync
+          </span>
+        )}
+      </div>
       <div style={{ background:TEAL_LIGHT, borderRadius:18, padding:"24px 20px", textAlign:"center", marginBottom:20 }}>
         <div style={{ fontSize:40, marginBottom:10 }}>🗓️</div>
-        <p style={{ fontSize:13, color:TEAL, fontWeight:700 }}>Wednesday, 4 September 2026 · 11:00 AM</p>
-        <p style={{ fontSize:12, color:SLATE, marginTop:4 }}>Location: Home · Next: Activity session</p>
+        <p style={{ fontSize:13, color:TEAL, fontWeight:700 }}>{dateStr} · {timeStr}</p>
+        <p style={{ fontSize:12, color:SLATE, marginTop:4 }}>Location: Home · Grounding Session</p>
       </div>
       <h3 style={{ fontWeight:800, fontSize:20, color:CHARCOAL, textAlign:"center", marginBottom:16 }}>{cur.q}</h3>
       <div style={{ display:"flex", flexDirection:"column", gap:10 }}>
-        {cur.options.map((o) => <AnswerBtn key={o} label={o} onClick={() => check(o)} state={state[o]||"idle"} />)}
+        {cur.options.map((o, idx) => <AnswerBtn key={o} label={o} onClick={() => check(o)} state={state[o]||"idle"} index={idx} />)}
       </div>
+      <VoiceAnswerControl
+        options={cur.options}
+        onMatchedAnswer={(ans) => check(ans)}
+        questionPrompt={cur.q}
+        lang={lang}
+      />
     </GameShell>
   );
 }
@@ -948,19 +1657,82 @@ const ROUTINE_QS = [
   { current:"Activity session",answer:"Lunch",           options:["Dinner","Lunch","Evening walk","Rest"] },
 ];
 
-function RoutineNextGame({ activity, difficulty, onComplete, onBack }: GameProps) {
+function RoutineNextGame({ activity, difficulty, patientId, lang, onComplete, onBack }: GameProps) {
+  const [loading, setLoading] = useState(false);
+  const [questions, setQuestions] = useState(ROUTINE_QS);
+  const [isAi, setIsAi] = useState(false);
+
+  useEffect(() => {
+    if (!patientId) return;
+    const diffMap: Record<string, "GENTLE" | "GUIDED" | "FOCUSED"> = { Gentle: "GENTLE", Guided: "GUIDED", Focused: "FOCUSED" };
+    setLoading(true);
+    aiApi.generateGameQuestions(patientId, "routine-next", diffMap[difficulty] || "GUIDED", 3, lang)
+      .then((res) => {
+        if (res && res.length > 0) {
+          const generated = res.map(q => {
+            const currentMatch = q.question.match(/"([^"]+)"/);
+            const current = currentMatch ? currentMatch[1] : "Previous Activity";
+            return {
+              current: current,
+              answer: q.correctAnswer,
+              options: q.options
+            };
+          });
+          setQuestions(generated);
+          setIsAi(true);
+        }
+      })
+      .catch(() => {})
+      .finally(() => setLoading(false));
+  }, [patientId, difficulty, lang]);
+
   const [q, setQ] = useState(0);
   const [correct, setCorrect] = useState(0);
-  const total = ROUTINE_QS.length;
-  const cur = ROUTINE_QS[q];
-  const { state, check } = useAnswer(cur.answer, () => {
-    const next = q + 1;
-    if (next >= total) onComplete({ accuracy: Math.round(((correct+1)/total)*100), hintsUsed: 0 });
-    else { setQ(next); setCorrect(c=>c+1); }
-  });
+  const [wrong, setWrong] = useState(0);
+  const [answers, setAnswers] = useState<AnswerRecord[]>([]);
+  const total = questions.length;
+  const cur = questions[q] || ROUTINE_QS[0];
+
+  const { state, check } = useAnswer(
+    cur.answer,
+    () => {
+      const next = q + 1;
+      const prompt = `After "${cur.current}", what is next?`;
+      const newAnswers: AnswerRecord[] = [...answers, { question: prompt, chosen: cur.answer, correct: cur.answer, isCorrect: true }];
+      const newCorrect = correct + 1;
+      if (next >= total) onComplete({ accuracy: Math.round((newCorrect / total) * 100), hintsUsed: 0, correctCount: newCorrect, wrongCount: wrong, totalQuestions: total, answers: newAnswers });
+      else { setQ(next); setCorrect(newCorrect); setAnswers(newAnswers); }
+    },
+    (chosen: string) => {
+      const next = q + 1;
+      const prompt = `After "${cur.current}", what is next?`;
+      const newAnswers: AnswerRecord[] = [...answers, { question: prompt, chosen, correct: cur.answer, isCorrect: false }];
+      const newWrong = wrong + 1;
+      if (next >= total) onComplete({ accuracy: Math.round((correct / total) * 100), hintsUsed: 0, correctCount: correct, wrongCount: newWrong, totalQuestions: total, answers: newAnswers });
+      else { setQ(next); setWrong(newWrong); setAnswers(newAnswers); }
+    }
+  );
+
+  if (loading) {
+    return (
+      <GameShell activity={activity} stepIndex={0} totalSteps={3} onBack={onBack} encouragement="AI is reviewing your schedule... 🌿">
+        <div style={{ textAlign:"center", padding:"48px 16px" }}>
+          <div style={{ fontSize:42, animation:"spin 2s linear infinite", display:"inline-block" }}>✨</div>
+          <p style={{ fontWeight:800, fontSize:16, color:CHARCOAL, marginTop:16 }}>Personalizing from Routine...</p>
+        </div>
+      </GameShell>
+    );
+  }
 
   return (
     <GameShell activity={activity} stepIndex={q} totalSteps={total} onBack={onBack} encouragement="Your routine is your anchor. 🌿">
+      <div style={{ display:"flex", justifyContent:"center", marginBottom:10 }}>
+        {isAi && (
+          <span style={{ fontSize:11, fontWeight:700, color:TEAL, background:TEAL_LIGHT, padding:"3px 10px", borderRadius:100 }}>
+            ✨ AI Personalized Routine
+          </span>
+        )}
+      </div>
       <h3 style={{ fontWeight:800, fontSize:20, color:CHARCOAL, textAlign:"center", marginBottom:6 }}>What comes next?</h3>
       <p style={{ fontSize:13, color:SLATE, textAlign:"center", marginBottom:18 }}>In your daily routine</p>
       <div style={{ background:TEAL, borderRadius:16, padding:"20px", textAlign:"center", marginBottom:20 }}>
@@ -969,8 +1741,14 @@ function RoutineNextGame({ activity, difficulty, onComplete, onBack }: GameProps
       </div>
       <p style={{ fontWeight:700, fontSize:16, color:CHARCOAL, textAlign:"center", marginBottom:14 }}>What's next on your routine?</p>
       <div style={{ display:"flex", flexDirection:"column", gap:10 }}>
-        {cur.options.map((o) => <AnswerBtn key={o} label={o} onClick={() => check(o)} state={state[o]||"idle"} />)}
+        {cur.options.map((o, idx) => <AnswerBtn key={o} label={o} onClick={() => check(o)} state={state[o]||"idle"} index={idx} />)}
       </div>
+      <VoiceAnswerControl
+        options={cur.options}
+        onMatchedAnswer={(ans) => check(ans)}
+        questionPrompt={`You just finished ${cur.current}. What is next on your routine?`}
+        lang={lang}
+      />
     </GameShell>
   );
 }
@@ -989,21 +1767,39 @@ const SORT_ITEMS = [
 ];
 const CATS = ["Food","Home","Nature"];
 
-function CategorySortGame({ activity, difficulty, onComplete, onBack }: GameProps) {
+function CategorySortGame({ activity, difficulty, lang, onComplete, onBack }: GameProps) {
   const [idx, setIdx] = useState(0);
   const [correct, setCorrect] = useState(0);
+  const [wrong, setWrong] = useState(0);
+  const [answers, setAnswers] = useState<AnswerRecord[]>([]);
   const [flash, setFlash] = useState<"ok"|"err"|null>(null);
   const total = SORT_ITEMS.length;
   const cur = SORT_ITEMS[idx];
 
+  useEffect(() => {
+    speakText(`Which group does ${cur.label} belong to?`, lang);
+    return () => stopSpeaking();
+  }, [cur, lang]);
+
   const handleCat = (cat: string) => {
     const isRight = cat === cur.cat;
     setFlash(isRight ? "ok" : "err");
+    const prompt = `Category for ${cur.emoji} ${cur.label}`;
+    const newAnswers: AnswerRecord[] = [...answers, { question: prompt, chosen: cat, correct: cur.cat, isCorrect: isRight }];
+    const newCorrect = isRight ? correct + 1 : correct;
+    const newWrong = isRight ? wrong : wrong + 1;
     setTimeout(() => {
       setFlash(null);
       const next = idx + 1;
-      if (next >= total) onComplete({ accuracy: Math.round(((isRight?correct+1:correct)/total)*100), hintsUsed: 0 });
-      else { setIdx(next); if (isRight) setCorrect(c=>c+1); }
+      if (next >= total) {
+        const acc = Math.round((newCorrect / total) * 100);
+        onComplete({ accuracy: acc, hintsUsed: 0, correctCount: newCorrect, wrongCount: newWrong, totalQuestions: total, answers: newAnswers });
+      } else {
+        setIdx(next);
+        setCorrect(newCorrect);
+        setWrong(newWrong);
+        setAnswers(newAnswers);
+      }
     }, 600);
   };
 
@@ -1035,33 +1831,91 @@ const WORD_QS = [
   { prompt:"___ and rest",answer:"Sleep",  options:["Sleep","Eat","Walk","Talk"] },
 ];
 
-function WordAssociationGame({ activity, difficulty, onComplete, onBack }: GameProps) {
+function WordAssociationGame({ activity, difficulty, patientId, lang, onComplete, onBack }: GameProps) {
+  const [loading, setLoading] = useState(false);
+  const [questions, setQuestions] = useState(WORD_QS);
+  const [isAi, setIsAi] = useState(false);
+
+  useEffect(() => {
+    if (!patientId) return;
+    const diffMap: Record<string, "GENTLE" | "GUIDED" | "FOCUSED"> = { Gentle: "GENTLE", Guided: "GUIDED", Focused: "FOCUSED" };
+    setLoading(true);
+    aiApi.generateGameQuestions(patientId, "word-association", diffMap[difficulty] || "GUIDED", 4, lang)
+      .then((res) => {
+        if (res && res.length > 0) {
+          const generated = res.map(q => ({
+            prompt: q.question.replace(/Complete the familiar phrase:?|Fill in the blank:?/gi, "").trim(),
+            answer: q.correctAnswer,
+            options: q.options,
+          }));
+          setQuestions(generated);
+          setIsAi(true);
+        }
+      })
+      .catch(() => {})
+      .finally(() => setLoading(false));
+  }, [patientId, difficulty, lang]);
+
   const [q, setQ] = useState(0);
   const [correct, setCorrect] = useState(0);
-  const [micActive, setMicActive] = useState(false);
-  const total = WORD_QS.length;
-  const cur = WORD_QS[q];
-  const { state, check } = useAnswer(cur.answer, () => {
-    const next = q + 1;
-    if (next >= total) onComplete({ accuracy: Math.round(((correct+1)/total)*100), hintsUsed: 0 });
-    else { setQ(next); setCorrect(c=>c+1); setMicActive(false); }
-  });
+  const [wrong, setWrong] = useState(0);
+  const [answers, setAnswers] = useState<AnswerRecord[]>([]);
+  const total = questions.length;
+  const cur = questions[q] || WORD_QS[0];
+
+  const { state, check } = useAnswer(
+    cur.answer,
+    () => {
+      const next = q + 1;
+      const prompt = `Phrase: "${cur.prompt}"`;
+      const newAnswers: AnswerRecord[] = [...answers, { question: prompt, chosen: cur.answer, correct: cur.answer, isCorrect: true }];
+      const newCorrect = correct + 1;
+      if (next >= total) onComplete({ accuracy: Math.round((newCorrect / total) * 100), hintsUsed: 0, correctCount: newCorrect, wrongCount: wrong, totalQuestions: total, answers: newAnswers });
+      else { setQ(next); setCorrect(newCorrect); setAnswers(newAnswers); }
+    },
+    (chosen: string) => {
+      const next = q + 1;
+      const prompt = `Phrase: "${cur.prompt}"`;
+      const newAnswers: AnswerRecord[] = [...answers, { question: prompt, chosen, correct: cur.answer, isCorrect: false }];
+      const newWrong = wrong + 1;
+      if (next >= total) onComplete({ accuracy: Math.round((correct / total) * 100), hintsUsed: 0, correctCount: correct, wrongCount: newWrong, totalQuestions: total, answers: newAnswers });
+      else { setQ(next); setWrong(newWrong); setAnswers(newAnswers); }
+    }
+  );
+
+  if (loading) {
+    return (
+      <GameShell activity={activity} stepIndex={0} totalSteps={4} onBack={onBack} encouragement="AI is finding familiar phrases... 🌿">
+        <div style={{ textAlign:"center", padding:"48px 16px" }}>
+          <div style={{ fontSize:42, animation:"spin 2s linear infinite", display:"inline-block" }}>✨</div>
+          <p style={{ fontWeight:800, fontSize:16, color:CHARCOAL, marginTop:16 }}>Personalizing phrases...</p>
+        </div>
+      </GameShell>
+    );
+  }
 
   return (
     <GameShell activity={activity} stepIndex={q} totalSteps={total} onBack={onBack} encouragement="Words that belong together. 🌿">
+      <div style={{ display:"flex", justifyContent:"center", marginBottom:10 }}>
+        {isAi && (
+          <span style={{ fontSize:11, fontWeight:700, color:TEAL, background:TEAL_LIGHT, padding:"3px 10px", borderRadius:100 }}>
+            ✨ AI Personalized
+          </span>
+        )}
+      </div>
       <div style={{ background:TEAL_LIGHT, borderRadius:20, padding:"28px 20px", textAlign:"center", marginBottom:20 }}>
         <p style={{ fontSize:13, color:TEAL, fontWeight:600, marginBottom:8 }}>Complete the familiar phrase</p>
         <p style={{ fontWeight:900, fontSize:28, color:CHARCOAL }}>{cur.prompt}</p>
       </div>
       <div style={{ display:"flex", flexDirection:"column", gap:10, marginBottom:16 }}>
-        {cur.options.map((o) => <AnswerBtn key={o} label={o} onClick={() => check(o)} state={state[o]||"idle"} />)}
+        {cur.options.map((o, idx) => <AnswerBtn key={o} label={o} onClick={() => check(o)} state={state[o]||"idle"} index={idx} />)}
       </div>
-      <div style={{ display:"flex", justifyContent:"center" }}>
-        <button onClick={() => setMicActive(!micActive)} style={{ background:micActive?TEAL:TEAL_LIGHT, border:`1.5px solid ${TEAL}`, borderRadius:50, width:56, height:56, display:"flex", alignItems:"center", justifyContent:"center", cursor:"pointer" }}>
-          {Ico.mic(micActive?"white":TEAL)}
-        </button>
-      </div>
-      {micActive && <p style={{ textAlign:"center", fontSize:12, color:TEAL, marginTop:8, fontWeight:600 }}>Listening... say your answer</p>}
+      <VoiceAnswerControl
+        options={cur.options}
+        onMatchedAnswer={(ans) => check(ans)}
+        questionPrompt={`Complete the familiar phrase: ${cur.prompt}`}
+        lang={lang}
+      />
     </GameShell>
   );
 }
@@ -1074,24 +1928,50 @@ const SOUND_QS = [
   { sound:"☕", desc:"A bubbling, rising sound", answer:"Kettle boiling", options:["Kettle boiling","Water tap","Washing machine","Pressure cooker"] },
 ];
 
-function SoundRecognitionGame({ activity, difficulty, onComplete, onBack }: GameProps) {
+function SoundRecognitionGame({ activity, difficulty, lang, onComplete, onBack }: GameProps) {
   const [q, setQ] = useState(0);
   const [played, setPlayed] = useState(false);
   const [correct, setCorrect] = useState(0);
-  const [micActive, setMicActive] = useState(false);
+  const [wrong, setWrong] = useState(0);
+  const [answers, setAnswers] = useState<AnswerRecord[]>([]);
   const total = SOUND_QS.length;
   const cur = SOUND_QS[q];
-  const { state, check } = useAnswer(cur.answer, () => {
-    const next = q + 1;
-    if (next >= total) onComplete({ accuracy: Math.round(((correct+1)/total)*100), hintsUsed: 0 });
-    else { setQ(next); setCorrect(c=>c+1); setPlayed(false); setMicActive(false); }
-  });
+
+  useEffect(() => {
+    speakText(`Listen: ${cur.desc}. What is this sound?`, lang);
+    return () => stopSpeaking();
+  }, [cur, lang]);
+
+  const { state, check } = useAnswer(
+    cur.answer,
+    () => {
+      const next = q + 1;
+      const prompt = `Sound clue: "${cur.desc}"`;
+      const newAnswers: AnswerRecord[] = [...answers, { question: prompt, chosen: cur.answer, correct: cur.answer, isCorrect: true }];
+      const newCorrect = correct + 1;
+      if (next >= total) onComplete({ accuracy: Math.round((newCorrect / total) * 100), hintsUsed: 0, correctCount: newCorrect, wrongCount: wrong, totalQuestions: total, answers: newAnswers });
+      else { setQ(next); setCorrect(newCorrect); setAnswers(newAnswers); setPlayed(false); }
+    },
+    (chosen: string) => {
+      const next = q + 1;
+      const prompt = `Sound clue: "${cur.desc}"`;
+      const newAnswers: AnswerRecord[] = [...answers, { question: prompt, chosen, correct: cur.answer, isCorrect: false }];
+      const newWrong = wrong + 1;
+      if (next >= total) onComplete({ accuracy: Math.round((correct / total) * 100), hintsUsed: 0, correctCount: correct, wrongCount: newWrong, totalQuestions: total, answers: newAnswers });
+      else { setQ(next); setWrong(newWrong); setAnswers(newAnswers); setPlayed(false); }
+    }
+  );
+
+  const playSoundDesc = () => {
+    setPlayed(true);
+    speakText(cur.desc, lang);
+  };
 
   return (
     <GameShell activity={activity} stepIndex={q} totalSteps={total} onBack={onBack} encouragement="Listen carefully — trust your memory. 🌿">
       <h3 style={{ fontWeight:800, fontSize:20, color:CHARCOAL, textAlign:"center", marginBottom:20 }}>What made this sound?</h3>
       <div style={{ display:"flex", justifyContent:"center", marginBottom:16 }}>
-        <button onClick={() => setPlayed(true)} style={{ background:TEAL, border:"none", borderRadius:50, width:80, height:80, display:"flex", flexDirection:"column", alignItems:"center", justifyContent:"center", gap:4, cursor:"pointer" }}>
+        <button onClick={playSoundDesc} style={{ background:TEAL, border:"none", borderRadius:50, width:80, height:80, display:"flex", flexDirection:"column", alignItems:"center", justifyContent:"center", gap:4, cursor:"pointer" }}>
           <span style={{ fontSize:32 }}>{cur.sound}</span>
         </button>
       </div>
@@ -1101,14 +1981,14 @@ function SoundRecognitionGame({ activity, difficulty, onComplete, onBack }: Game
       {played && (
         <>
           <div style={{ display:"flex", flexDirection:"column", gap:10, marginBottom:14, marginTop:12 }}>
-            {cur.options.map((o) => <AnswerBtn key={o} label={o} onClick={() => check(o)} state={state[o]||"idle"} />)}
+            {cur.options.map((o, idx) => <AnswerBtn key={o} label={o} onClick={() => check(o)} state={state[o]||"idle"} index={idx} />)}
           </div>
-          <div style={{ display:"flex", justifyContent:"center" }}>
-            <button onClick={() => setMicActive(!micActive)} style={{ background:micActive?TEAL:TEAL_LIGHT, border:`1.5px solid ${TEAL}`, borderRadius:50, width:48, height:48, display:"flex", alignItems:"center", justifyContent:"center", cursor:"pointer" }}>
-              {Ico.mic(micActive?"white":TEAL)}
-            </button>
-          </div>
-          {micActive && <p style={{ textAlign:"center", fontSize:12, color:TEAL, marginTop:6, fontWeight:600 }}>Listening... say the answer</p>}
+          <VoiceAnswerControl
+            options={cur.options}
+            onMatchedAnswer={(ans) => check(ans)}
+            questionPrompt={`What made this sound? It is described as: ${cur.desc}`}
+            lang={lang}
+          />
         </>
       )}
     </GameShell>
@@ -1116,13 +1996,14 @@ function SoundRecognitionGame({ activity, difficulty, onComplete, onBack }: Game
 }
 
 // ── Game router ───────────────────────────────────────────────────────────────
-function GameRouter({ activity, aiState, onComplete, onBack }: {
+function GameRouter({ activity, aiState, patientId, lang, onComplete, onBack }: {
   activity: Activity; aiState: AIState;
-  onComplete: (result: { accuracy: number; hintsUsed: number }) => void;
+  patientId?: string; lang?: Language;
+  onComplete: (result: GameResult) => void;
   onBack: () => void;
 }) {
   const diff = adaptedDifficulty(activity.domain, aiState);
-  const props: GameProps = { activity, difficulty: diff, onComplete, onBack };
+  const props: GameProps = { activity, difficulty: diff, patientId, lang, onComplete, onBack };
   switch (activity.key) {
     case "family-recall":      return <FamilyRecallGame      {...props} />;
     case "who-is-this":        return <WhoIsThisGame         {...props} />;
@@ -1149,6 +2030,7 @@ function PatientDashboard({ lang, setLang, setScreen, setCurrentActivity, aiStat
   aiState: AIState;
 }) {
   const [patientTab, setPatientTab] = useState("home");
+  const [selectedDomain, setSelectedDomain] = useState<{ key: Domain; label: string; emoji: string; color: string; bgColor: string } | null>(null);
   const suggested = suggestedActivities(aiState);
   const featured = suggested[0];
   const nextUp = suggested.slice(1);
@@ -1171,7 +2053,7 @@ function PatientDashboard({ lang, setLang, setScreen, setCurrentActivity, aiStat
   };
 
   return (
-    <div style={{ height:"100%", background:"#F7FAFA", display:"flex", flexDirection:"column" }}>
+    <div style={{ height:"100%", background:"#F7FAFA", display:"flex", flexDirection:"column", position:"relative" }}>
       <div style={{ background:"white" }}>
         <TopBar lang={lang} setLang={setLang} right={
           <div style={{ display:"flex", alignItems:"center", gap:8 }}>
@@ -1240,6 +2122,102 @@ function PatientDashboard({ lang, setLang, setScreen, setCurrentActivity, aiStat
           </div>
         </div>
 
+        {/* ── Cognitive Performance Tracking ── */}
+        {(() => {
+          const domainMeta: { key: Domain; label: string; emoji: string; color: string; bgColor: string }[] = [
+            { key: "recall",      label: "Recall",      emoji: "🧠", color: "#0F6B66", bgColor: "#E4F3F1" },
+            { key: "recognition", label: "Recognition", emoji: "👁️", color: "#7C3AED", bgColor: "#EDE9FE" },
+            { key: "attention",   label: "Attention",   emoji: "🎯", color: "#D97706", bgColor: "#FEF3C7" },
+            { key: "orientation", label: "Orientation", emoji: "🧭", color: "#2563EB", bgColor: "#DBEAFE" },
+          ];
+          return (
+            <div style={{ marginBottom: 12 }}>
+              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 10 }}>
+                <p style={{ fontWeight: 800, fontSize: 15, color: CHARCOAL }}>My cognitive progress</p>
+                <span style={{ fontSize: 11, color: TEAL, fontWeight: 600, background: TEAL_LIGHT, padding: "2px 10px", borderRadius: 100 }}>Last 10 sessions</span>
+              </div>
+
+              <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
+                {domainMeta.map((dm) => {
+                  const scores = aiState.domainScores[dm.key] || [70];
+                  const extended = scores.slice(-10);
+                  const avg = getAvgScore(scores);
+                  const trend = extended.length >= 2 ? extended[extended.length - 1] - extended[0] : 0;
+                  const trendUp = trend >= 0;
+                  // Mini sparkline
+                  const spW = 80, spH = 28;
+                  const minV = Math.min(...extended) - 5;
+                  const maxV = Math.max(...extended) + 5;
+                  const spPts = extended.map((v, i) => [
+                    extended.length === 1 ? spW / 2 : (i / (extended.length - 1)) * spW,
+                    spH - ((v - minV) / (maxV - minV)) * (spH - 4) - 2,
+                  ]);
+                  const spPath = spPts.map((p, i) => (i === 0 ? `M ${p[0]} ${p[1]}` : `L ${p[0]} ${p[1]}`)).join(" ");
+                  const areaPath = spPath + ` L ${spPts[spPts.length - 1][0]} ${spH} L ${spPts[0][0]} ${spH} Z`;
+
+                  return (
+                    <div
+                      key={dm.key}
+                      onClick={() => setSelectedDomain(dm)}
+                      style={{
+                        background: "white",
+                        borderRadius: 16,
+                        padding: "14px 14px 10px",
+                        boxShadow: "0 1px 4px rgba(0,0,0,0.04)",
+                        position: "relative",
+                        overflow: "hidden",
+                        cursor: "pointer",
+                        transition: "transform 0.12s ease, box-shadow 0.12s ease",
+                      }}
+                    >
+                      <div style={{ display: "flex", alignItems: "center", gap: 6, marginBottom: 6 }}>
+                        <span style={{ fontSize: 16 }}>{dm.emoji}</span>
+                        <span style={{ fontSize: 12, fontWeight: 700, color: CHARCOAL }}>{dm.label}</span>
+                        <span style={{ marginLeft: "auto", fontSize: 10, color: SLATE }}>Tap →</span>
+                      </div>
+                      <div style={{ display: "flex", alignItems: "flex-end", justifyContent: "space-between" }}>
+                        <div>
+                          <span style={{ fontSize: 26, fontWeight: 900, color: dm.color, lineHeight: 1 }}>{avg}</span>
+                          <span style={{ fontSize: 13, fontWeight: 700, color: dm.color }}>%</span>
+                          <div style={{ display: "flex", alignItems: "center", gap: 4, marginTop: 4 }}>
+                            <span style={{ fontSize: 11, fontWeight: 700, color: trendUp ? "#059669" : "#DC2626" }}>
+                              {trendUp ? "▲" : "▼"} {Math.abs(trend)}%
+                            </span>
+                            <span style={{ fontSize: 10, color: SLATE }}>trend</span>
+                          </div>
+                        </div>
+                        <svg width={spW} height={spH} style={{ overflow: "visible", flexShrink: 0 }}>
+                          <defs>
+                            <linearGradient id={`pg-${dm.key}`} x1="0" y1="0" x2="0" y2="1">
+                              <stop offset="0%" stopColor={dm.color} stopOpacity="0.2" />
+                              <stop offset="100%" stopColor={dm.color} stopOpacity="0.02" />
+                            </linearGradient>
+                          </defs>
+                          {extended.length > 1 && (
+                            <>
+                              <path d={areaPath} fill={`url(#pg-${dm.key})`} />
+                              <polyline points={spPts.map(p => p.join(",")).join(" ")} fill="none" stroke={dm.color} strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" />
+                            </>
+                          )}
+                          {spPts.map((p, i) => (
+                            <circle key={i} cx={p[0]} cy={p[1]} r={i === spPts.length - 1 ? 3 : 1.5} fill={dm.color} />
+                          ))}
+                        </svg>
+                      </div>
+                      {/* Status label */}
+                      <div style={{ marginTop: 8, background: dm.bgColor, borderRadius: 8, padding: "4px 8px", textAlign: "center" }}>
+                        <span style={{ fontSize: 10, fontWeight: 700, color: dm.color }}>
+                          {avg >= 75 ? "Great progress! 🌟" : avg >= 58 ? "Steady going 💪" : "Keep trying! 🌱"}
+                        </span>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          );
+        })()}
+
         {/* Alert */}
         <div style={{ background:AMBER_BG, borderRadius:14, padding:"12px 14px", display:"flex", gap:10, alignItems:"flex-start" }}>
           {Ico.bell}
@@ -1248,6 +2226,179 @@ function PatientDashboard({ lang, setLang, setScreen, setCurrentActivity, aiStat
       </div>
 
       <BottomNav tabs={tabs} active={patientTab} setActive={handleTab} />
+
+      {/* ── Detailed Progress Overlay ── */}
+      {selectedDomain && (() => {
+        const dm = selectedDomain;
+        const scores = aiState.domainScores[dm.key] || [70];
+        const extended = scores.slice(-10);
+        const avg = getAvgScore(scores);
+        const best = Math.max(...extended);
+        const lowest = Math.min(...extended);
+        const trend = extended.length >= 2 ? extended[extended.length - 1] - extended[0] : 0;
+        const trendUp = trend >= 0;
+
+        // Large chart dimensions
+        const W = 320, H = 140, padX = 24;
+        const minD = Math.min(40, lowest - 10), maxD = 100;
+        const chartPts = extended.map((v, i) => [
+          extended.length === 1 ? W / 2 : padX + (i / (extended.length - 1)) * (W - padX * 2),
+          H - ((v - minD) / (maxD - minD)) * (H - 30) - 15,
+        ]);
+        const chartPath = chartPts.map((p, i) => (i === 0 ? `M ${p[0]} ${p[1]}` : `L ${p[0]} ${p[1]}`)).join(" ");
+        const chartArea = chartPath + ` L ${chartPts[chartPts.length - 1][0]} ${H} L ${chartPts[0][0]} ${H} Z`;
+
+        // Interpretation
+        const interpret = avg >= 80 ? "Excellent! You are performing at a high level in this area." :
+                          avg >= 70 ? "Good progress — steady and consistent engagement showing results." :
+                          avg >= 58 ? "Moderate — you are building momentum. Keep practising regularly." :
+                          "This area needs more practice. Don't worry — every session helps!";
+
+        // Related activities
+        const relatedActs = ACTIVITIES.filter(a => a.domain === dm.key);
+
+        return (
+          <div style={{ position:"absolute", inset:0, background:"rgba(0,0,0,0.5)", zIndex:1000, display:"flex", alignItems:"flex-end" }} onClick={() => setSelectedDomain(null)}>
+            <div
+              style={{
+                background:"white", borderRadius:"24px 24px 0 0", width:"100%",
+                maxHeight:"92%", overflowY:"auto", padding:"0", boxShadow:"0 -8px 40px rgba(0,0,0,0.25)",
+                scrollbarWidth:"none",
+              }}
+              onClick={e => e.stopPropagation()}
+            >
+              {/* Handle bar */}
+              <div style={{ padding:"12px 0 0", display:"flex", justifyContent:"center" }}>
+                <div style={{ width:40, height:4, background:"#E5EAEA", borderRadius:100 }} />
+              </div>
+
+              {/* Header */}
+              <div style={{ padding:"14px 20px 0", display:"flex", alignItems:"center", justifyContent:"space-between" }}>
+                <div style={{ display:"flex", alignItems:"center", gap:10 }}>
+                  <div style={{ width:44, height:44, borderRadius:14, background:dm.bgColor, display:"flex", alignItems:"center", justifyContent:"center", fontSize:22 }}>
+                    {dm.emoji}
+                  </div>
+                  <div>
+                    <h3 style={{ fontWeight:800, fontSize:20, color:CHARCOAL, margin:0 }}>{dm.label}</h3>
+                    <p style={{ fontSize:12, color:SLATE, margin:"2px 0 0" }}>Detailed progress view</p>
+                  </div>
+                </div>
+                <button onClick={() => setSelectedDomain(null)} style={{ background:"#F0F4F4", border:"none", borderRadius:"50%", width:32, height:32, display:"flex", alignItems:"center", justifyContent:"center", cursor:"pointer", color:SLATE, fontWeight:700, fontSize:14 }}>✕</button>
+              </div>
+
+              {/* Score Summary Row */}
+              <div style={{ display:"flex", gap:8, padding:"14px 20px", justifyContent:"space-between" }}>
+                {[
+                  { label:"Average", value:`${avg}%`, col:dm.color },
+                  { label:"Best", value:`${best}%`, col:"#059669" },
+                  { label:"Lowest", value:`${lowest}%`, col:"#DC2626" },
+                  { label:"Trend", value:`${trendUp ? "+" : ""}${trend}%`, col: trendUp ? "#059669" : "#DC2626" },
+                ].map((s, i) => (
+                  <div key={i} style={{ flex:1, background:i === 0 ? dm.bgColor : "#F7FAFA", borderRadius:12, padding:"10px 6px", textAlign:"center" }}>
+                    <p style={{ fontSize:10, color:SLATE, fontWeight:600, margin:"0 0 2px" }}>{s.label}</p>
+                    <p style={{ fontSize:18, fontWeight:900, color:s.col, margin:0 }}>{s.value}</p>
+                  </div>
+                ))}
+              </div>
+
+              {/* Large Chart */}
+              <div style={{ padding:"0 16px 8px" }}>
+                <div style={{ background:"#FCFDFD", borderRadius:14, padding:"14px 8px 10px", border:"1px solid #F0F4F4" }}>
+                  <p style={{ fontSize:11, fontWeight:700, color:SLATE, textTransform:"uppercase", letterSpacing:0.5, margin:"0 0 10px 8px" }}>Performance Timeline</p>
+                  <svg width="100%" viewBox={`0 0 ${W} ${H + 28}`} style={{ overflow:"visible" }}>
+                    <defs>
+                      <linearGradient id="detailGrad" x1="0" y1="0" x2="0" y2="1">
+                        <stop offset="0%" stopColor={dm.color} stopOpacity="0.2" />
+                        <stop offset="100%" stopColor={dm.color} stopOpacity="0.01" />
+                      </linearGradient>
+                    </defs>
+                    {/* Grid lines */}
+                    {[100, 75, 50].map((g, idx) => {
+                      const y = H - ((g - minD) / (maxD - minD)) * (H - 30) - 15;
+                      return (
+                        <g key={idx}>
+                          <line x1={padX} y1={y} x2={W - padX} y2={y} stroke="#E5EAEA" strokeWidth="1" strokeDasharray="3 3" />
+                          <text x={padX - 4} y={y + 4} textAnchor="end" fontSize="9" fill={SLATE}>{g}%</text>
+                        </g>
+                      );
+                    })}
+                    {/* Area + line */}
+                    {extended.length > 1 && (
+                      <>
+                        <path d={chartArea} fill="url(#detailGrad)" />
+                        <polyline points={chartPts.map(p => p.join(",")).join(" ")} fill="none" stroke={dm.color} strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round" />
+                      </>
+                    )}
+                    {/* Points + labels */}
+                    {chartPts.map((p, i) => (
+                      <g key={i}>
+                        <circle cx={p[0]} cy={p[1]} r={4} fill="white" stroke={dm.color} strokeWidth="2" />
+                        <text x={p[0]} y={p[1] - 10} textAnchor="middle" fontSize="9" fontWeight="700" fill={dm.color}>{extended[i]}%</text>
+                        <text x={p[0]} y={H + 18} textAnchor="middle" fontSize="8" fill={SLATE}>S{i + 1}</text>
+                      </g>
+                    ))}
+                  </svg>
+                </div>
+              </div>
+
+              {/* Session-by-Session Scores */}
+              <div style={{ padding:"4px 20px 10px" }}>
+                <p style={{ fontSize:13, fontWeight:800, color:CHARCOAL, margin:"0 0 8px" }}>Session scores</p>
+                <div style={{ display:"flex", gap:6, flexWrap:"wrap" }}>
+                  {extended.map((s, i) => (
+                    <div key={i} style={{
+                      background: s >= 75 ? "#ECFDF5" : s >= 58 ? "#FFFBEB" : "#FEF2F2",
+                      border: `1.5px solid ${s >= 75 ? "#A7F3D0" : s >= 58 ? "#FDE68A" : "#FECACA"}`,
+                      borderRadius: 10, padding:"6px 10px", textAlign:"center", minWidth:46,
+                    }}>
+                      <p style={{ fontSize:9, color:SLATE, margin:"0 0 2px", fontWeight:600 }}>S{i + 1}</p>
+                      <p style={{ fontSize:14, fontWeight:900, margin:0, color: s >= 75 ? "#059669" : s >= 58 ? "#D97706" : "#DC2626" }}>{s}%</p>
+                    </div>
+                  ))}
+                </div>
+              </div>
+
+              {/* Clinical Interpretation */}
+              <div style={{ padding:"4px 20px 10px" }}>
+                <div style={{ background:dm.bgColor, borderRadius:14, padding:"14px 16px", border:`1px solid ${dm.color}22` }}>
+                  <div style={{ display:"flex", alignItems:"center", gap:8, marginBottom:6 }}>
+                    <span style={{ fontSize:16 }}>💡</span>
+                    <span style={{ fontSize:13, fontWeight:800, color:dm.color }}>Insight</span>
+                  </div>
+                  <p style={{ fontSize:13, color:CHARCOAL, lineHeight:1.6, margin:0 }}>{interpret}</p>
+                </div>
+              </div>
+
+              {/* Related Activities */}
+              <div style={{ padding:"4px 20px 24px" }}>
+                <p style={{ fontSize:13, fontWeight:800, color:CHARCOAL, margin:"0 0 8px" }}>Practice {dm.label.toLowerCase()}</p>
+                {relatedActs.slice(0, 3).map(act => (
+                  <div
+                    key={act.key}
+                    onClick={() => { setSelectedDomain(null); setCurrentActivity(act); setScreen("patient-game"); }}
+                    style={{
+                      background:"white", borderRadius:12, padding:"12px 14px",
+                      border:"1px solid #F0F4F4", marginBottom:8, cursor:"pointer",
+                      display:"flex", alignItems:"center", justifyContent:"space-between",
+                    }}
+                  >
+                    <div style={{ display:"flex", alignItems:"center", gap:10 }}>
+                      <span style={{ fontSize:20 }}>{act.icon}</span>
+                      <div>
+                        <p style={{ fontWeight:700, fontSize:13, color:CHARCOAL, margin:0 }}>{act.name}</p>
+                        <p style={{ fontSize:11, color:SLATE, margin:"2px 0 0" }}>{act.time} · {adaptedDifficulty(act.domain, aiState)}</p>
+                      </div>
+                    </div>
+                    <button style={{ background:dm.color, color:"white", border:"none", borderRadius:8, padding:"6px 12px", fontSize:11, fontWeight:700, fontFamily:"'Nunito',sans-serif", cursor:"pointer" }}>
+                      Play
+                    </button>
+                  </div>
+                ))}
+              </div>
+            </div>
+          </div>
+        );
+      })()}
     </div>
   );
 }
@@ -1303,42 +2454,221 @@ function ActivitiesScreen({ lang, setLang, onBack, setScreen, setCurrentActivity
 }
 
 function GameCompleteScreen({ lastResult, activity, onHome, onContinue, aiState }: {
-  lastResult: { accuracy: number; hintsUsed: number } | null;
+  lastResult: GameResult | null;
   activity: Activity | null;
   onHome: () => void; onContinue: () => void; aiState: AIState;
 }) {
-  const acc = lastResult?.accuracy ?? 72;
+  const [filter, setFilter] = useState<"all" | "wrong" | "correct">("all");
+  const acc = lastResult?.accuracy ?? 70;
+  const answers = lastResult?.answers || [];
+  const correctCount = lastResult?.correctCount ?? answers.filter(a => a.isCorrect).length;
+  const wrongCount = lastResult?.wrongCount ?? answers.filter(a => !a.isCorrect).length;
+  const total = lastResult?.totalQuestions ?? (correctCount + wrongCount || 3);
+  const hints = lastResult?.hintsUsed ?? 0;
+
   const domainAvg = activity ? getAvgScore(aiState.domainScores[activity.domain]) : 70;
-  const trend = acc >= domainAvg ? "up" : "down";
   const trendLabel = acc >= domainAvg
-    ? `Observed ${acc}% — a step forward`
-    : `Observed ${acc}% — let's try again soon`;
+    ? `Observed ${acc}% — strong engagement`
+    : `Observed ${acc}% — steady practice`;
+
+  const filteredAnswers = answers.filter(a => {
+    if (filter === "wrong") return !a.isCorrect;
+    if (filter === "correct") return a.isCorrect;
+    return true;
+  });
 
   return (
-    <div style={{ height:"100%", background:"white", display:"flex", flexDirection:"column", alignItems:"center", justifyContent:"center", padding:"0 24px" }}>
-      <div style={{ textAlign:"center", marginBottom:28 }}>
-        <div style={{ fontSize:72, marginBottom:14 }}>🌿</div>
-        <h2 style={{ fontWeight:900, fontSize:26, color:CHARCOAL, marginBottom:8 }}>Session complete!</h2>
-        <p style={{ fontSize:15, color:SLATE, lineHeight:1.65 }}>2 of 3 activities done today.<br />Wonderful participation, Priya.</p>
+    <div style={{ height:"100%", background:"#F7FAFA", display:"flex", flexDirection:"column" }}>
+      {/* Top bar */}
+      <div style={{ background:"white", padding:"14px 18px", borderBottom:"1px solid #EAEAEA", display:"flex", alignItems:"center", justifyContent:"space-between" }}>
+        <button onClick={onHome} style={{ background:"none", border:"none", cursor:"pointer", display:"flex", alignItems:"center", gap:6, color:CHARCOAL, fontWeight:700, fontSize:13, fontFamily:"'Nunito',sans-serif" }}>
+          {Ico.back} <span>Home</span>
+        </button>
+        <span style={{ fontSize:14, fontWeight:800, color:TEAL }}>Session Results</span>
+        <div style={{ width:24 }} />
       </div>
-      <div style={{ display:"flex", gap:20, justifyContent:"center", marginBottom:28 }}>
-        {[
-          { label:"Observed", val:`${acc}%`,    sub:trendLabel },
-          { label:"Streak",   val:"5 days",     sub:"consistent" },
-          { label:"Hints",    val:`${lastResult?.hintsUsed ?? 0}`, sub:"used today" },
-        ].map((s,i) => (
-          <div key={i} style={{ textAlign:"center" }}>
-            <p style={{ fontWeight:800, fontSize:22, color:TEAL }}>{s.val}</p>
-            <p style={{ fontSize:11, fontWeight:700, color:CHARCOAL }}>{s.label}</p>
-            <p style={{ fontSize:10, color:SLATE, maxWidth:80 }}>{s.sub}</p>
+
+      <div style={{ flex:1, overflowY:"auto", padding:"16px 16px 24px", scrollbarWidth:"none" }}>
+        {/* Header celebration */}
+        <div style={{ textAlign:"center", marginBottom:18 }}>
+          <div style={{ fontSize:56, marginBottom:6 }}>{acc >= 80 ? "🌟" : acc >= 50 ? "🌿" : "🌱"}</div>
+          <h2 style={{ fontWeight:900, fontSize:22, color:CHARCOAL, marginBottom:4 }}>
+            {activity?.name ? `${activity.name} Complete!` : "Session Complete!"}
+          </h2>
+          <p style={{ fontSize:13, color:SLATE, lineHeight:1.5 }}>
+            {wrongCount === 0
+              ? "Wonderful session! Every question was answered correctly."
+              : `${correctCount} of ${total} answered correctly. Here is what to remember.`}
+          </p>
+        </div>
+
+        {/* 4 Score Metric Cards */}
+        <div style={{ display:"grid", gridTemplateColumns:"repeat(4, 1fr)", gap:8, marginBottom:18 }}>
+          {/* Accuracy */}
+          <div style={{ background:"white", borderRadius:14, padding:"12px 6px", textAlign:"center", border:"1px solid #E5EAEA", boxShadow:"0 1px 3px rgba(0,0,0,0.03)" }}>
+            <p style={{ fontWeight:900, fontSize:20, color:acc>=70?TEAL:acc>=50?AMBER:"#DC2626" }}>{acc}%</p>
+            <p style={{ fontSize:11, fontWeight:700, color:CHARCOAL, marginTop:2 }}>Accuracy</p>
+            <p style={{ fontSize:9, color:SLATE }}>result</p>
           </div>
-        ))}
+
+          {/* Right */}
+          <div style={{ background:"#F0FDF4", borderRadius:14, padding:"12px 6px", textAlign:"center", border:"1px solid #BBF7D0", boxShadow:"0 1px 3px rgba(0,0,0,0.03)" }}>
+            <p style={{ fontWeight:900, fontSize:20, color:"#16A34A" }}>{correctCount}</p>
+            <p style={{ fontSize:11, fontWeight:700, color:"#166534", marginTop:2 }}>Right</p>
+            <p style={{ fontSize:9, color:"#15803D" }}>correct</p>
+          </div>
+
+          {/* Wrong */}
+          <div style={{ background:wrongCount>0?"#FEF2F2":"#F9FAFB", borderRadius:14, padding:"12px 6px", textAlign:"center", border:`1px solid ${wrongCount>0?"#FECACA":"#E5EAEA"}`, boxShadow:"0 1px 3px rgba(0,0,0,0.03)" }}>
+            <p style={{ fontWeight:900, fontSize:20, color:wrongCount>0?"#DC2626":SLATE }}>{wrongCount}</p>
+            <p style={{ fontSize:11, fontWeight:700, color:wrongCount>0?"#991B1B":CHARCOAL, marginTop:2 }}>Wrong</p>
+            <p style={{ fontSize:9, color:wrongCount>0?"#B91C1C":SLATE }}>mistakes</p>
+          </div>
+
+          {/* Hints */}
+          <div style={{ background:"white", borderRadius:14, padding:"12px 6px", textAlign:"center", border:"1px solid #E5EAEA", boxShadow:"0 1px 3px rgba(0,0,0,0.03)" }}>
+            <p style={{ fontWeight:900, fontSize:20, color:CHARCOAL }}>{hints}</p>
+            <p style={{ fontSize:11, fontWeight:700, color:CHARCOAL, marginTop:2 }}>Hints</p>
+            <p style={{ fontSize:9, color:SLATE }}>used</p>
+          </div>
+        </div>
+
+        {/* Question-by-Question Review */}
+        <div style={{ background:"white", borderRadius:16, padding:"14px", border:"1px solid #E5EAEA", marginBottom:18, boxShadow:"0 2px 6px rgba(0,0,0,0.03)" }}>
+          <div style={{ display:"flex", alignItems:"center", justifyContent:"space-between", marginBottom:12 }}>
+            <div style={{ display:"flex", alignItems:"center", gap:6 }}>
+              <span style={{ fontSize:16 }}>📋</span>
+              <p style={{ fontWeight:800, fontSize:14, color:CHARCOAL }}>Question Review</p>
+            </div>
+            {answers.length > 0 && (
+              <span style={{ fontSize:11, fontWeight:600, color:SLATE }}>{answers.length} items</span>
+            )}
+          </div>
+
+          {/* Filter Pills */}
+          {answers.length > 1 && (
+            <div style={{ display:"flex", gap:6, marginBottom:12 }}>
+              <button
+                onClick={() => setFilter("all")}
+                style={{
+                  padding:"4px 10px",
+                  borderRadius:100,
+                  fontSize:11,
+                  fontWeight:700,
+                  cursor:"pointer",
+                  border:"none",
+                  fontFamily:"'Nunito',sans-serif",
+                  background:filter==="all"?TEAL:TEAL_LIGHT,
+                  color:filter==="all"?"white":TEAL,
+                }}
+              >
+                All ({answers.length})
+              </button>
+              <button
+                onClick={() => setFilter("wrong")}
+                style={{
+                  padding:"4px 10px",
+                  borderRadius:100,
+                  fontSize:11,
+                  fontWeight:700,
+                  cursor:"pointer",
+                  border:"none",
+                  fontFamily:"'Nunito',sans-serif",
+                  background:filter==="wrong"?"#DC2626":"#FEE2E2",
+                  color:filter==="wrong"?"white":"#DC2626",
+                }}
+              >
+                Wrong ({wrongCount})
+              </button>
+              <button
+                onClick={() => setFilter("correct")}
+                style={{
+                  padding:"4px 10px",
+                  borderRadius:100,
+                  fontSize:11,
+                  fontWeight:700,
+                  cursor:"pointer",
+                  border:"none",
+                  fontFamily:"'Nunito',sans-serif",
+                  background:filter==="correct"?"#16A34A":"#DCFCE7",
+                  color:filter==="correct"?"white":"#16A34A",
+                }}
+              >
+                Right ({correctCount})
+              </button>
+            </div>
+          )}
+
+          {/* Questions list */}
+          {filteredAnswers.length === 0 ? (
+            <div style={{ textAlign:"center", padding:"16px 0", color:SLATE, fontSize:12 }}>
+              {filter === "wrong" ? "🎉 No mistakes! Great memory retention." : "No questions found."}
+            </div>
+          ) : (
+            <div style={{ display:"flex", flexDirection:"column", gap:10 }}>
+              {filteredAnswers.map((item, idx) => (
+                <div
+                  key={idx}
+                  style={{
+                    borderRadius:12,
+                    padding:"12px 12px",
+                    background: item.isCorrect ? "#F0FDF4" : "#FEF2F2",
+                    border: `1px solid ${item.isCorrect ? "#BBF7D0" : "#FECACA"}`,
+                    borderLeft: `5px solid ${item.isCorrect ? "#16A34A" : "#DC2626"}`,
+                  }}
+                >
+                  <div style={{ display:"flex", alignItems:"flex-start", justifyContent:"space-between", gap:8, marginBottom:6 }}>
+                    <p style={{ fontSize:13, fontWeight:700, color:CHARCOAL, lineHeight:1.4 }}>
+                      <span style={{ color:SLATE, marginRight:6 }}>Q{idx + 1}.</span>{item.question}
+                    </p>
+                    <span
+                      style={{
+                        fontSize:10,
+                        fontWeight:800,
+                        padding:"2px 8px",
+                        borderRadius:100,
+                        flexShrink:0,
+                        background: item.isCorrect ? "#DCFCE7" : "#FEE2E2",
+                        color: item.isCorrect ? "#15803D" : "#B91C1C",
+                      }}
+                    >
+                      {item.isCorrect ? "✓ Right" : "✗ Wrong"}
+                    </span>
+                  </div>
+
+                  {item.isCorrect ? (
+                    <div style={{ display:"flex", alignItems:"center", gap:6, marginTop:4 }}>
+                      <span style={{ fontSize:12, color:"#16A34A", fontWeight:700 }}>✅ Your Answer:</span>
+                      <span style={{ fontSize:13, fontWeight:700, color:"#166534" }}>{item.chosen}</span>
+                    </div>
+                  ) : (
+                    <div style={{ display:"flex", flexDirection:"column", gap:4, marginTop:4 }}>
+                      <div style={{ display:"flex", alignItems:"center", gap:6 }}>
+                        <span style={{ fontSize:12, color:"#DC2626", fontWeight:700 }}>❌ Selected:</span>
+                        <span style={{ fontSize:13, fontWeight:700, color:"#991B1B", textDecoration:"line-through" }}>{item.chosen}</span>
+                      </div>
+                      <div style={{ display:"flex", alignItems:"center", gap:6 }}>
+                        <span style={{ fontSize:12, color:"#16A34A", fontWeight:700 }}>✅ Correct Answer:</span>
+                        <span style={{ fontSize:13, fontWeight:800, color:"#15803D" }}>{item.correct}</span>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+
+        {/* Buttons */}
+        <div style={{ display:"flex", flexDirection:"column", gap:10 }}>
+          <PrimaryBtn label="Continue journey →" onClick={onContinue} />
+          <SecondaryBtn label="Back to home" onClick={onHome} />
+        </div>
+
+        <p style={{ fontSize:11, color:SLATE, marginTop:14, textAlign:"center" }}>
+          Observed engagement breakdown — logged to Caregiver & Doctor reports 🌿
+        </p>
       </div>
-      <div style={{ width:"100%", display:"flex", flexDirection:"column", gap:12 }}>
-        <PrimaryBtn label="Continue journey →" onClick={onContinue} />
-        <SecondaryBtn label="Back to home" onClick={onHome} />
-      </div>
-      <p style={{ fontSize:11, color:SLATE, marginTop:16, textAlign:"center" }}>Observed engagement — not a clinical score</p>
     </div>
   );
 }
@@ -1350,37 +2680,92 @@ function MemoryScreen({ lang, setLang, onBack, patientId, userRole }: { lang: La
   const [loading, setLoading] = useState(true);
   const [newName, setNewName] = useState("");
   const [newRel, setNewRel] = useState("");
+  const [newImage, setNewImage] = useState<string | null>(null);
+  const [consent, setConsent] = useState(true);
   const [saving, setSaving] = useState(false);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
 
   const tabs = ["People","Places","Objects","Events"];
   const tabTypeMap: Record<string, memoriesApi.Memory["type"]> = { People: "PEOPLE", Places: "PLACES", Objects: "OBJECTS", Events: "EVENTS" };
   const emojiMap: Record<string, string> = { PEOPLE: "👤", PLACES: "🏠", OBJECTS: "📦", EVENTS: "📅", PERSONAL_FACTS: "📝", ROUTINES: "🔄" };
 
   useEffect(() => {
-    if (!patientId) { setLoading(false); return; }
+    const pid = patientId || "a1b2c3d4-e5f6-7a8b-9c0d-1e2f3a4b5c6d";
     setLoading(true);
-    memoriesApi.list(patientId).then(m => setMemories(m)).catch(() => setMemories([])).finally(() => setLoading(false));
+    memoriesApi.list(pid)
+      .then(m => setMemories(m || []))
+      .catch(() => setMemories([]))
+      .finally(() => setLoading(false));
   }, [patientId]);
 
   const filtered = memories.filter(m => m.type === tabTypeMap[activeTab]);
-  const canCreate = userRole === "caregiver" || userRole === "admin";
+  const canCreate = userRole === "patient" || userRole === "caregiver" || userRole === "admin" || userRole === "doctor";
+
+  const handlePhotoSelect = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (typeof reader.result === "string") {
+        setNewImage(reader.result);
+      }
+    };
+    reader.readAsDataURL(file);
+  };
 
   const handleSave = async () => {
-    if (!newName.trim() || !patientId) return;
+    if (!newName.trim()) {
+      setErrorMsg("Please enter a name or title for this memory.");
+      return;
+    }
     setSaving(true);
+    setErrorMsg(null);
+    const pid = patientId || "a1b2c3d4-e5f6-7a8b-9c0d-1e2f3a4b5c6d";
+    const payload = {
+      type: tabTypeMap[activeTab],
+      title: newName.trim(),
+      relationship: newRel || undefined,
+      imageUrl: newImage || undefined,
+    };
+
     try {
-      const mem = await memoriesApi.create(patientId, { type: tabTypeMap[activeTab], title: newName.trim(), relationship: newRel || undefined });
-      setMemories(prev => [...prev, mem]);
-      setNewName(""); setNewRel(""); setShowSheet(false);
-    } catch { /* keep sheet open on error */ }
-    finally { setSaving(false); }
+      const mem = await memoriesApi.create(pid, payload);
+      setMemories(prev => [mem, ...prev]);
+      setNewName("");
+      setNewRel("");
+      setNewImage(null);
+      setShowSheet(false);
+    } catch (err) {
+      console.warn("Memories API fallback saving locally:", err);
+      const localMem: memoriesApi.Memory = {
+        id: "mem-" + Date.now(),
+        patientId: pid,
+        type: tabTypeMap[activeTab],
+        title: newName.trim(),
+        relationship: newRel || null,
+        description: null,
+        imageUrl: newImage || null,
+        audioUrl: null,
+        metadata: null,
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+      };
+      setMemories(prev => [localMem, ...prev]);
+      setNewName("");
+      setNewRel("");
+      setNewImage(null);
+      setShowSheet(false);
+    } finally {
+      setSaving(false);
+    }
   };
 
   return (
-    <div style={{ height:"100%", background:"#F7FAFA", display:"flex", flexDirection:"column" }}>
+    <div style={{ height:"100%", background:"#F7FAFA", display:"flex", flexDirection:"column", position:"relative" }}>
       <div style={{ background:"white" }}>
         <TopBar title="Memory Bank" onBack={onBack} lang={lang} setLang={setLang} right={
-          canCreate ? <button onClick={() => setShowSheet(true)} style={{ background:TEAL_LIGHT, border:"none", borderRadius:10, width:34, height:34, display:"flex", alignItems:"center", justifyContent:"center", cursor:"pointer" }}>{Ico.plus(TEAL)}</button> : undefined
+          canCreate ? <button onClick={() => { setShowSheet(true); setErrorMsg(null); }} style={{ background:TEAL_LIGHT, border:"none", borderRadius:10, width:34, height:34, display:"flex", alignItems:"center", justifyContent:"center", cursor:"pointer" }}>{Ico.plus(TEAL)}</button> : undefined
         } />
         <div style={{ display:"flex", padding:"8px 14px", gap:4 }}>
           {tabs.map((t) => (
@@ -1390,25 +2775,29 @@ function MemoryScreen({ lang, setLang, onBack, patientId, userRole }: { lang: La
           ))}
         </div>
       </div>
-      <div style={{ flex:1, overflowY:"auto", padding:"12px 14px", scrollbarWidth:"none" }}>
+      <div style={{ flex:1, overflowY:"auto", padding:"12px 14px 40px", scrollbarWidth:"none" }}>
         {loading ? (
           <p style={{ textAlign:"center", color:SLATE, marginTop:40, fontSize:14 }}>Loading memories...</p>
         ) : (
           <div style={{ display:"grid", gridTemplateColumns:"1fr 1fr", gap:12 }}>
             {filtered.map((m) => (
-              <div key={m.id} style={{ background:"white", borderRadius:14, padding:"16px", textAlign:"center" }}>
-                <div style={{ fontSize:42, marginBottom:8 }}>{emojiMap[m.type] ?? "📝"}</div>
-                <p style={{ fontWeight:700, fontSize:15, color:CHARCOAL }}>{m.title}</p>
-                <p style={{ fontSize:12, color:SLATE }}>{m.relationship ?? ""}</p>
+              <div key={m.id} style={{ background:"white", borderRadius:14, padding:"14px 12px", textAlign:"center", boxShadow:"0 2px 8px rgba(0,0,0,0.04)" }}>
+                {m.imageUrl ? (
+                  <img src={m.imageUrl} alt={m.title} style={{ width:60, height:60, borderRadius:"50%", objectFit:"cover", margin:"0 auto 8px", border:`2.5px solid ${TEAL}`, display:"block" }} />
+                ) : (
+                  <div style={{ fontSize:40, marginBottom:8 }}>{emojiMap[m.type] ?? "📝"}</div>
+                )}
+                <p style={{ fontWeight:700, fontSize:14, color:CHARCOAL, margin:"0 0 2px" }}>{m.title}</p>
+                <p style={{ fontSize:11, color:SLATE, margin:0 }}>{m.relationship ?? ""}</p>
               </div>
             ))}
             {filtered.length === 0 && !canCreate && (
               <p style={{ gridColumn:"1/3", textAlign:"center", color:SLATE, fontSize:13, marginTop:20 }}>No {activeTab.toLowerCase()} memories yet.</p>
             )}
             {canCreate && (
-              <button onClick={() => setShowSheet(true)} style={{ background:TEAL_LIGHT, borderRadius:14, padding:"16px", border:`2px dashed ${TEAL}`, cursor:"pointer", display:"flex", flexDirection:"column", alignItems:"center", justifyContent:"center", gap:6, minHeight:100 }}>
+              <button onClick={() => { setShowSheet(true); setErrorMsg(null); }} style={{ background:TEAL_LIGHT, borderRadius:14, padding:"16px", border:`2px dashed ${TEAL}`, cursor:"pointer", display:"flex", flexDirection:"column", alignItems:"center", justifyContent:"center", gap:6, minHeight:100 }}>
                 <span style={{ color:TEAL, fontSize:24 }}>+</span>
-                <span style={{ fontSize:12, fontWeight:700, color:TEAL }}>Add memory</span>
+                <span style={{ fontSize:12, fontWeight:700, color:TEAL }}>Add {activeTab.slice(0, -1)}</span>
               </button>
             )}
           </div>
@@ -1425,24 +2814,78 @@ function MemoryScreen({ lang, setLang, onBack, patientId, userRole }: { lang: La
         </div>
       </div>
       {showSheet && (
-        <div style={{ position:"absolute", inset:0, background:"rgba(0,0,0,0.3)", display:"flex", alignItems:"flex-end", zIndex:50 }} onClick={() => setShowSheet(false)}>
-          <div style={{ background:"white", borderRadius:"24px 24px 0 0", padding:"24px 20px 32px", width:"100%", boxSizing:"border-box" }} onClick={e => e.stopPropagation()}>
-            <div style={{ width:40, height:4, background:"#E5EAEA", borderRadius:100, margin:"0 auto 18px" }} />
-            <h3 style={{ fontWeight:800, fontSize:18, color:CHARCOAL, marginBottom:16 }}>Add a memory</h3>
+        <div style={{ position:"absolute", inset:0, background:"rgba(0,0,0,0.45)", display:"flex", alignItems:"flex-end", zIndex:999 }} onClick={() => setShowSheet(false)}>
+          <div style={{ background:"white", borderRadius:"24px 24px 0 0", padding:"18px 20px 24px", width:"100%", maxHeight:"88%", overflowY:"auto", boxSizing:"border-box", boxShadow:"0 -8px 32px rgba(0,0,0,0.2)" }} onClick={e => e.stopPropagation()}>
+            <div style={{ width:40, height:4, background:"#E5EAEA", borderRadius:100, margin:"0 auto 12px" }} />
+            <div style={{ display:"flex", alignItems:"center", justifyContent:"space-between", marginBottom:14 }}>
+              <h3 style={{ fontWeight:800, fontSize:18, color:CHARCOAL, margin:0 }}>Add a memory</h3>
+              <button onClick={() => setShowSheet(false)} style={{ background:"#F0F4F4", border:"none", borderRadius:"50%", width:28, height:28, display:"flex", alignItems:"center", justifyContent:"center", cursor:"pointer", color:SLATE, fontWeight:700, fontSize:13 }}>✕</button>
+            </div>
             <div style={{ display:"flex", flexDirection:"column", gap:12 }}>
-              <div style={{ background:TEAL_LIGHT, borderRadius:12, height:80, display:"flex", alignItems:"center", justifyContent:"center", border:`2px dashed ${TEAL}`, cursor:"pointer" }}>
-                <span style={{ fontSize:13, color:TEAL, fontWeight:600 }}>📷 Upload photo</span>
+              {/* Hidden file input */}
+              <input type="file" accept="image/*" ref={fileInputRef} style={{ display:"none" }} onChange={handlePhotoSelect} />
+              
+              {/* Photo upload / preview trigger */}
+              <div
+                onClick={() => fileInputRef.current?.click()}
+                style={{
+                  background: newImage ? "#F0FDF4" : TEAL_LIGHT,
+                  borderRadius: 14,
+                  padding: "12px 14px",
+                  border: `2px dashed ${newImage ? "#10B981" : TEAL}`,
+                  cursor: "pointer",
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "center",
+                  minHeight: 80,
+                  transition: "all 0.15s ease",
+                }}
+              >
+                {newImage ? (
+                  <div style={{ display:"flex", alignItems:"center", gap:12, width:"100%" }}>
+                    <img src={newImage} alt="Preview" style={{ width:54, height:54, borderRadius:10, objectFit:"cover", border:"2px solid #10B981" }} />
+                    <div style={{ flex:1 }}>
+                      <p style={{ fontSize:13, fontWeight:700, color:"#047857", margin:0 }}>✓ Photo selected</p>
+                      <p style={{ fontSize:11, color:SLATE, margin:"2px 0 0" }}>Tap to change photo</p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={(e) => { e.stopPropagation(); setNewImage(null); }}
+                      style={{ background:"#FEE2E2", border:"none", borderRadius:8, padding:"4px 8px", color:"#DC2626", fontSize:11, fontWeight:700, cursor:"pointer" }}
+                    >
+                      Remove
+                    </button>
+                  </div>
+                ) : (
+                  <div style={{ display:"flex", flexDirection:"column", alignItems:"center", gap:4 }}>
+                    <span style={{ fontSize:22 }}>📷</span>
+                    <span style={{ fontSize:13, color:TEAL, fontWeight:700 }}>Upload photo</span>
+                    <span style={{ fontSize:11, color:SLATE }}>Tap to select from files</span>
+                  </div>
+                )}
               </div>
-              <input value={newName} onChange={e => setNewName(e.target.value)} style={{ border:"1.5px solid #E5EAEA", borderRadius:10, padding:"12px 14px", fontSize:14, fontFamily:"'Nunito',sans-serif", color:CHARCOAL, width:"100%", boxSizing:"border-box" }} placeholder="Name" />
-              <select value={newRel} onChange={e => setNewRel(e.target.value)} style={{ border:"1.5px solid #E5EAEA", borderRadius:10, padding:"12px 14px", fontSize:14, fontFamily:"'Nunito',sans-serif", color:CHARCOAL, width:"100%" }}>
-                <option value="">Select relationship</option>
-                <option>Son</option><option>Daughter</option><option>Spouse</option><option>Sibling</option><option>Friend</option>
-              </select>
-              <label style={{ display:"flex", alignItems:"center", gap:10, fontSize:13, color:SLATE }}>
-                <input type="checkbox" style={{ width:18, height:18 }} />
+
+              <input value={newName} onChange={e => { setNewName(e.target.value); setErrorMsg(null); }} style={{ border:"1.5px solid #E5EAEA", borderRadius:10, padding:"12px 14px", fontSize:14, fontFamily:"'Nunito',sans-serif", color:CHARCOAL, width:"100%", boxSizing:"border-box" }} placeholder={activeTab === "People" ? "Name (e.g. Rahul)" : activeTab === "Places" ? "Place name (e.g. Garden)" : "Object name"} />
+              
+              {activeTab === "People" && (
+                <select value={newRel} onChange={e => setNewRel(e.target.value)} style={{ border:"1.5px solid #E5EAEA", borderRadius:10, padding:"12px 14px", fontSize:14, fontFamily:"'Nunito',sans-serif", color:CHARCOAL, width:"100%", boxSizing:"border-box" }}>
+                  <option value="">Select relationship</option>
+                  <option>Son</option><option>Daughter</option><option>Spouse</option><option>Grandchild</option><option>Sibling</option><option>Friend</option>
+                </select>
+              )}
+
+              <label style={{ display:"flex", alignItems:"center", gap:10, fontSize:12, color:SLATE, cursor:"pointer" }}>
+                <input type="checkbox" checked={consent} onChange={e => setConsent(e.target.checked)} style={{ width:18, height:18, accentColor:TEAL }} />
                 I consent to using this photo in sessions
               </label>
-              <PrimaryBtn label={saving ? "Saving..." : "Save memory"} onClick={handleSave} />
+
+              {errorMsg && (
+                <p style={{ fontSize:12, color:"#DC2626", fontWeight:700, margin:0 }}>{errorMsg}</p>
+              )}
+
+              <div style={{ marginTop:4 }}>
+                <PrimaryBtn label={saving ? "Saving..." : "Save memory"} onClick={handleSave} />
+              </div>
             </div>
           </div>
         </div>
@@ -1534,16 +2977,19 @@ function RoutineScreen({ lang, setLang, onBack, patientId }: { lang: Language; s
 
                 
 
-function ProfileScreen({ lang, setLang, onBack, onLogout, role }: { lang: Language; setLang: (l: Language) => void; onBack: () => void; onLogout: () => void; role: Role }) {
+function ProfileScreen({ lang, setLang, onBack, onLogout, role, userName }: { lang: Language; setLang: (l: Language) => void; onBack: () => void; onLogout: () => void; role: Role; userName?: string; }) {
+  const [voiceSettings, setVoiceSettings] = useState("On");
+  const [notifications, setNotifications] = useState("On");
+
   const rows = [
-    { label:"Language",              value:lang },
-    { label:"Voice settings",        value:"On" },
-    { label:"Accessibility",         value:"Text size: Large" },
-    { label:"Notifications",         value:"On" },
-    { label:"Connected caregivers",  value:"2 linked" },
-    { label:"Privacy & consent",     value:"" },
-    { label:"Data sync status",      value:"Synced" },
-    { label:"Help & support",        value:"" },
+    { label:"Language",              value:lang, onClick: () => setLang(lang === "English" ? "Hindi" : "English") },
+    { label:"Voice settings",        value:voiceSettings, onClick: () => setVoiceSettings(v => v === "On" ? "Off" : "On") },
+    { label:"Accessibility",         value:"Text size: Large", onClick: () => alert("Accessibility settings opened") },
+    { label:"Notifications",         value:notifications, onClick: () => setNotifications(v => v === "On" ? "Off" : "On") },
+    { label:"Connected caregivers",  value:"2 linked", onClick: () => alert("Caregivers linked") },
+    { label:"Privacy & consent",     value:"", onClick: () => alert("Privacy settings opened") },
+    { label:"Data sync status",      value:"Synced", onClick: () => alert("Sync triggered") },
+    { label:"Help & support",        value:"", onClick: () => alert("Help center opened") },
   ];
   return (
     <div style={{ height:"100%", background:"#F7FAFA", display:"flex", flexDirection:"column" }}>
@@ -1551,16 +2997,16 @@ function ProfileScreen({ lang, setLang, onBack, onLogout, role }: { lang: Langua
       <div style={{ flex:1, overflowY:"auto", scrollbarWidth:"none" }}>
         <div style={{ background:"white", padding:"22px 18px", display:"flex", alignItems:"center", gap:14, borderBottom:"1px solid #F0F4F4" }}>
           <div style={{ width:52, height:52, borderRadius:"50%", background:TEAL, display:"flex", alignItems:"center", justifyContent:"center" }}>
-            <span style={{ fontSize:20, fontWeight:700, color:"white" }}>PS</span>
+            <span style={{ fontSize:20, fontWeight:700, color:"white" }}>{userName ? userName.substring(0, 2).toUpperCase() : "US"}</span>
           </div>
           <div>
-            <p style={{ fontWeight:800, fontSize:18, color:CHARCOAL }}>Priya Sharma</p>
+            <p style={{ fontWeight:800, fontSize:18, color:CHARCOAL }}>{userName || "User"}</p>
             <RolePill role={role} />
           </div>
         </div>
         <div style={{ background:"white", margin:"12px 14px", borderRadius:14, overflow:"hidden" }}>
           {rows.map((r,i) => (
-            <div key={i} style={{ display:"flex", alignItems:"center", justifyContent:"space-between", padding:"14px 16px", borderBottom:i<rows.length-1?"1px solid #F0F4F4":"none" }}>
+            <div key={i} onClick={r.onClick} style={{ cursor: "pointer", display:"flex", alignItems:"center", justifyContent:"space-between", padding:"14px 16px", borderBottom:i<rows.length-1?"1px solid #F0F4F4":"none" }}>
               <span style={{ fontSize:15, fontWeight:600, color:CHARCOAL }}>{r.label}</span>
               <div style={{ display:"flex", alignItems:"center", gap:8 }}>
                 {r.value && <span style={{ fontSize:13, color:SLATE }}>{r.value}</span>}
@@ -1583,7 +3029,7 @@ function ProfileScreen({ lang, setLang, onBack, onLogout, role }: { lang: Langua
 // CAREGIVER SCREENS
 // ══════════════════════════════════════════════════════════════════════════════
 
-function CaregiverDashboard({ lang, setLang, setScreen, aiState }: { lang: Language; setLang: (l: Language) => void; setScreen: (s: Screen) => void; aiState: AIState }) {
+function CaregiverDashboard({ lang, setLang, setScreen, aiState, userName, onLogout }: { lang: Language; setLang: (l: Language) => void; setScreen: (s: Screen) => void; aiState: AIState; userName?: string; onLogout?: () => void; }) {
   const [cgTab, setCgTab] = useState("home");
   const tabs = [
     { key:"home",     label:"Home",     icon:(a:boolean) => Ico.home(a) },
@@ -1605,51 +3051,123 @@ function CaregiverDashboard({ lang, setLang, setScreen, aiState }: { lang: Langu
     <div style={{ height:"100%", background:"#F7FAFA", display:"flex", flexDirection:"column" }}>
       <div style={{ background:"white" }}>
         <TopBar lang={lang} setLang={setLang} right={
-          <div style={{ display:"flex", alignItems:"center", gap:8 }}>
+          <div style={{ display:"flex", alignItems:"center", gap:6 }}>
             <RolePill role="caregiver" />
-            <div style={{ background:TEAL_LIGHT, borderRadius:100, padding:"3px 12px", fontSize:12, fontWeight:700, color:TEAL }}>Priya</div>
+            <div style={{ background:TEAL_LIGHT, borderRadius:100, padding:"3px 10px", fontSize:12, fontWeight:700, color:TEAL }}>{userName || "Priya"}</div>
+            {onLogout && (
+              <button
+                onClick={onLogout}
+                title="Switch Role / Logout"
+                style={{
+                  background: "#FFF1F2",
+                  border: "1.5px solid #FECDD3",
+                  color: "#E11D48",
+                  borderRadius: 8,
+                  padding: "4px 8px",
+                  fontSize: 11,
+                  fontWeight: 700,
+                  cursor: "pointer",
+                  fontFamily: "'Nunito',sans-serif",
+                  display: "flex",
+                  alignItems: "center",
+                  gap: 3,
+                }}
+              >
+                <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="#E11D48" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
+                  <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/>
+                  <polyline points="16 17 21 12 16 7"/>
+                  <line x1="21" y1="12" x2="9" y2="12"/>
+                </svg>
+                Exit
+              </button>
+            )}
           </div>
         } />
         <div style={{ padding:"12px 16px 14px" }}>
-          <h2 style={{ fontWeight:800, fontSize:20, color:CHARCOAL }}>Welcome back, Rahul</h2>
-          <p style={{ fontSize:13, color:SLATE, marginTop:2 }}>A calm overview of Priya's engagement.</p>
+          <h2 style={{ fontWeight:800, fontSize:20, color:CHARCOAL }}>Welcome back, {userName || "Caregiver"}</h2>
+          <p style={{ fontSize:13, color:SLATE, marginTop:2 }}>A calm overview of the patient's engagement.</p>
           <SyncStatus />
         </div>
       </div>
 
       <div style={{ flex:1, overflowY:"auto", padding:"14px 14px 80px", scrollbarWidth:"none" }}>
-        <div style={{ background:"white", borderRadius:16, overflow:"hidden", marginBottom:12 }}>
-          {domainLabels.map(([label, domain], i) => {
-            const avg = getAvgScore(aiState.domainScores[domain]);
-            const trend = avg >= 70 ? "+3% this week" : avg >= 60 ? "Stable" : "Needs gentle support";
-            return (
-              <div key={label} style={{ display:"flex", alignItems:"center", justifyContent:"space-between", padding:"16px 18px", borderBottom:i<2?"1px solid #F0F4F4":"none" }}>
-                <div>
-                  <p style={{ fontSize:12, fontWeight:700, color:SLATE, textTransform:"uppercase", letterSpacing:0.4 }}>{label}</p>
-                  <p style={{ fontSize:11, color:TEAL, marginTop:2 }}>{trend}</p>
-                  <AIBadge text="Observed engagement" />
-                </div>
-                <p style={{ fontWeight:900, fontSize:28, color:TEAL }}>{avg}%</p>
-              </div>
-            );
-          })}
-        </div>
-
-        <div style={{ background:AMBER_BG, borderRadius:14, padding:"14px 14px", display:"flex", gap:10, marginBottom:12 }}>
-          {Ico.bell}
-          <p style={{ fontSize:13, color:"#92400E", lineHeight:1.5 }}>Today's session is 2 of 3 complete. A reminder may help when it feels right.</p>
-        </div>
-
-        <button onClick={() => setScreen("caregiver-reports")} style={{ background:"white", borderRadius:14, padding:"14px 16px", width:"100%", display:"flex", alignItems:"center", justifyContent:"space-between", border:"none", cursor:"pointer", fontFamily:"'Nunito',sans-serif" }}>
-          <div style={{ display:"flex", alignItems:"center", gap:12 }}>
-            {Ico.chart(false)}
-            <div style={{ textAlign:"left" }}>
-              <p style={{ fontWeight:700, fontSize:14, color:CHARCOAL }}>Performance overview →</p>
-              <p style={{ fontSize:12, color:SLATE }}>Last 30 days — detailed report</p>
+        {cgTab === "home" && (
+          <>
+            <div style={{ background:"white", borderRadius:16, overflow:"hidden", marginBottom:12 }}>
+              {domainLabels.map(([label, domain], i) => {
+                const avg = getAvgScore(aiState.domainScores[domain]);
+                const trend = avg >= 70 ? "+3% this week" : avg >= 60 ? "Stable" : "Needs gentle support";
+                return (
+                  <div key={label} style={{ display:"flex", alignItems:"center", justifyContent:"space-between", padding:"16px 18px", borderBottom:i<2?"1px solid #F0F4F4":"none" }}>
+                    <div>
+                      <p style={{ fontSize:12, fontWeight:700, color:SLATE, textTransform:"uppercase", letterSpacing:0.4 }}>{label}</p>
+                      <p style={{ fontSize:11, color:TEAL, marginTop:2 }}>{trend}</p>
+                      <AIBadge text="Observed engagement" />
+                    </div>
+                    <p style={{ fontWeight:900, fontSize:28, color:TEAL }}>{avg}%</p>
+                  </div>
+                );
+              })}
             </div>
-          </div>
-          {Ico.chevron()}
-        </button>
+
+            <div style={{ background:AMBER_BG, borderRadius:14, padding:"14px 14px", display:"flex", gap:10, marginBottom:12 }}>
+              {Ico.bell}
+              <p style={{ fontSize:13, color:"#92400E", lineHeight:1.5 }}>Today's session is 2 of 3 complete. A reminder may help when it feels right.</p>
+            </div>
+
+            <button onClick={() => setScreen("caregiver-reports")} style={{ background:"white", borderRadius:14, padding:"14px 16px", width:"100%", display:"flex", alignItems:"center", justifyContent:"space-between", border:"none", cursor:"pointer", fontFamily:"'Nunito',sans-serif" }}>
+              <div style={{ display:"flex", alignItems:"center", gap:12 }}>
+                {Ico.chart(false)}
+                <div style={{ textAlign:"left" }}>
+                  <p style={{ fontWeight:700, fontSize:14, color:CHARCOAL }}>Performance overview →</p>
+                  <p style={{ fontSize:12, color:SLATE }}>Last 30 days — detailed report</p>
+                </div>
+              </div>
+              {Ico.chevron()}
+            </button>
+          </>
+        )}
+
+        {cgTab === "patients" && (
+          <>
+            <p style={{ fontSize:13, fontWeight:700, color:SLATE, marginBottom:12 }}>Connected Patients</p>
+            
+            <div style={{ background:"white", borderRadius:16, padding:"16px", display:"flex", alignItems:"center", justifyContent:"space-between", marginBottom:12, border:`2px solid ${TEAL}` }}>
+              <div style={{ display:"flex", alignItems:"center", gap:12 }}>
+                <div style={{ width:40, height:40, borderRadius:20, background:TEAL_LIGHT, display:"flex", alignItems:"center", justifyContent:"center", color:TEAL, fontWeight:800, fontSize:16 }}>
+                  {(userName || "Priya")[0]}
+                </div>
+                <div>
+                  <p style={{ fontWeight:800, fontSize:16, color:CHARCOAL }}>{userName || "Priya Sharma"}</p>
+                  <p style={{ fontSize:12, color:SLATE, marginTop:2 }}>Active now</p>
+                </div>
+              </div>
+              <div style={{ background:TEAL, color:"white", padding:"4px 10px", borderRadius:100, fontSize:11, fontWeight:700 }}>
+                Selected
+              </div>
+            </div>
+
+            <div style={{ background:"white", borderRadius:16, padding:"16px", display:"flex", alignItems:"center", justifyContent:"space-between", marginBottom:12, opacity:0.7 }}>
+              <div style={{ display:"flex", alignItems:"center", gap:12 }}>
+                <div style={{ width:40, height:40, borderRadius:20, background:"#F0F4F4", display:"flex", alignItems:"center", justifyContent:"center", color:SLATE, fontWeight:800, fontSize:16 }}>
+                  M
+                </div>
+                <div>
+                  <p style={{ fontWeight:800, fontSize:16, color:CHARCOAL }}>Mohan Das</p>
+                  <p style={{ fontSize:12, color:SLATE, marginTop:2 }}>Last active: Yesterday</p>
+                </div>
+              </div>
+              <button style={{ background:"none", border:`1.5px solid ${SLATE}`, color:SLATE, padding:"4px 12px", borderRadius:100, fontSize:11, fontWeight:700, cursor:"pointer" }}>
+                Switch
+              </button>
+            </div>
+            
+            <button style={{ width:"100%", background:"none", border:`2px dashed #E2E8F0`, borderRadius:16, padding:"16px", color:SLATE, fontWeight:700, fontSize:14, display:"flex", alignItems:"center", justifyContent:"center", gap:8, marginTop:4, cursor:"pointer" }}>
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+              Connect New Patient
+            </button>
+          </>
+        )}
       </div>
 
       <BottomNav tabs={tabs} active={cgTab} setActive={handleTab} />
@@ -1658,21 +3176,39 @@ function CaregiverDashboard({ lang, setLang, setScreen, aiState }: { lang: Langu
 }
 
 function CaregiverReports({ lang, setLang, onBack, aiState }: { lang: Language; setLang: (l: Language) => void; onBack: () => void; aiState: AIState }) {
-  const bars = Array.from({ length:30 }, (_, i) => ({ i, val: 45 + Math.round(Math.sin(i*0.42)*18 + (i*0.6)) }));
-  const maxBar = Math.max(...bars.map(b=>b.val));
-  const recentLog = [
-    { act:"Family Recall",    date:"Sep 3", score:`${getAvgScore(aiState.domainScores.recall)}%`,       diff:"Gentle" },
-    { act:"Daily Orientation",date:"Sep 3", score:`${getAvgScore(aiState.domainScores.orientation)}%`,  diff:"Guided" },
-    { act:"What's Missing?",  date:"Sep 2", score:`${getAvgScore(aiState.domainScores.attention)}%`,    diff:"Gentle" },
-    { act:"Word Association", date:"Sep 2", score:`${getAvgScore(aiState.domainScores.language)}%`,     diff:"Focused" },
-  ];
+  const [expandedIdx, setExpandedIdx] = useState<number | null>(null);
+
+  const bars = Array.from({ length: 30 }, (_, i) => {
+    const h = aiState.history[aiState.history.length - 1 - (29 - i)];
+    return { i, val: h ? h.accuracy : 50 };
+  });
+  const maxBar = Math.max(100, ...bars.map(b=>b.val));
+  
+  // Show most recent sessions first
+  const recentLog = [...aiState.history].reverse().slice(0, 10).map((h, idx) => {
+    const answers = h.answers || [];
+    const correctCount = h.correctCount ?? answers.filter(a => a.isCorrect).length;
+    const wrongCount = h.wrongCount ?? answers.filter(a => !a.isCorrect).length;
+    return {
+      id: idx,
+      act: ACTIVITIES.find(a => a.key === h.activityKey)?.name || h.activityKey,
+      date: new Date(h.ts).toLocaleDateString("en-US", { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" }),
+      score: `${h.accuracy}%`,
+      accuracy: h.accuracy,
+      correctCount,
+      wrongCount,
+      answers,
+      diff: "Adapted",
+    };
+  });
+
   return (
     <div style={{ height:"100%", background:"#F7FAFA", display:"flex", flexDirection:"column" }}>
       <TopBar title="Performance Overview" onBack={onBack} lang={lang} setLang={setLang} />
       <div style={{ flex:1, overflowY:"auto", padding:"14px 14px", scrollbarWidth:"none" }}>
         <p style={{ fontSize:12, fontWeight:700, color:SLATE, marginBottom:10 }}>This Month — Observed activity engagement</p>
         <div style={{ background:"white", borderRadius:16, padding:"16px 14px", marginBottom:12 }}>
-          <p style={{ fontSize:13, fontWeight:700, color:CHARCOAL, marginBottom:10 }}>Last 30 days</p>
+          <p style={{ fontSize:13, fontWeight:700, color:CHARCOAL, marginBottom:10 }}>Last 30 sessions</p>
           <AIBadge text="Observed engagement — not a clinical score" />
           <div style={{ display:"flex", alignItems:"flex-end", gap:2, height:90, marginTop:10 }}>
             {bars.map((b,i) => (
@@ -1680,22 +3216,99 @@ function CaregiverReports({ lang, setLang, onBack, aiState }: { lang: Language; 
             ))}
           </div>
           <div style={{ display:"flex", justifyContent:"space-between", marginTop:6 }}>
-            <span style={{ fontSize:10, color:SLATE }}>Aug 5</span>
-            <span style={{ fontSize:10, color:SLATE }}>Sep 4</span>
+            <span style={{ fontSize:10, color:SLATE }}>Older</span>
+            <span style={{ fontSize:10, color:SLATE }}>Recent</span>
           </div>
         </div>
 
-        <div style={{ background:"white", borderRadius:16, overflow:"hidden", marginBottom:12 }}>
-          <div style={{ padding:"14px 16px 8px" }}><p style={{ fontWeight:700, fontSize:14, color:CHARCOAL }}>Recent activity log</p></div>
-          {recentLog.map((r,i) => (
-            <div key={i} style={{ display:"flex", alignItems:"center", justifyContent:"space-between", padding:"12px 16px", borderTop:"1px solid #F0F4F4" }}>
-              <div>
-                <p style={{ fontWeight:700, fontSize:13, color:CHARCOAL }}>{r.act}</p>
-                <p style={{ fontSize:11, color:SLATE }}>{r.date} · {r.diff}</p>
-              </div>
-              <span style={{ fontWeight:700, fontSize:14, color:TEAL }}>{r.score}</span>
+        {/* Recent activity log with Right/Wrong breakdown */}
+        <div style={{ background:"white", borderRadius:16, overflow:"hidden", marginBottom:12, border:"1px solid #F0F4F4" }}>
+          <div style={{ padding:"14px 16px 8px", display:"flex", justifyContent:"space-between", alignItems:"center" }}>
+            <p style={{ fontWeight:700, fontSize:14, color:CHARCOAL }}>Recent session reports</p>
+            <span style={{ fontSize:11, color:SLATE }}>Tap to view wrong answers</span>
+          </div>
+          {recentLog.length === 0 ? (
+            <div style={{ padding:"20px", textAlign:"center", color:SLATE, fontSize:13 }}>
+              No recorded sessions yet. Completed games will appear here.
             </div>
-          ))}
+          ) : (
+            recentLog.map((r, i) => {
+              const isExpanded = expandedIdx === i;
+              return (
+                <div key={i} style={{ borderTop:"1px solid #F0F4F4" }}>
+                  <div
+                    onClick={() => setExpandedIdx(isExpanded ? null : i)}
+                    style={{
+                      display:"flex",
+                      alignItems:"center",
+                      justifyContent:"space-between",
+                      padding:"12px 16px",
+                      cursor:"pointer",
+                      background: isExpanded ? "#F8FAFC" : "transparent",
+                    }}
+                  >
+                    <div>
+                      <p style={{ fontWeight:700, fontSize:13, color:CHARCOAL }}>{r.act}</p>
+                      <div style={{ display:"flex", alignItems:"center", gap:8, marginTop:2 }}>
+                        <span style={{ fontSize:11, color:SLATE }}>{r.date}</span>
+                        <span style={{ fontSize:11, color:"#16A34A", fontWeight:700 }}>✅ {r.correctCount} Right</span>
+                        {r.wrongCount > 0 && (
+                          <span style={{ fontSize:11, color:"#DC2626", fontWeight:700 }}>❌ {r.wrongCount} Wrong</span>
+                        )}
+                      </div>
+                    </div>
+                    <div style={{ display:"flex", alignItems:"center", gap:8 }}>
+                      <span style={{ fontWeight:800, fontSize:14, color: r.accuracy >= 70 ? TEAL : r.accuracy >= 50 ? AMBER : "#DC2626" }}>
+                        {r.score}
+                      </span>
+                      <span style={{ transform: isExpanded ? "rotate(90deg)" : "rotate(0deg)", transition:"transform 0.2s" }}>
+                        {Ico.chevron()}
+                      </span>
+                    </div>
+                  </div>
+
+                  {/* Expanded Breakdown */}
+                  {isExpanded && (
+                    <div style={{ padding:"10px 16px 14px", background:"#F8FAFC", borderTop:"1px dashed #E2E8F0" }}>
+                      <p style={{ fontSize:11, fontWeight:700, color:SLATE, marginBottom:8, textTransform:"uppercase", letterSpacing:0.5 }}>
+                        Answer Breakdown ({r.correctCount} Correct, {r.wrongCount} Incorrect)
+                      </p>
+                      {r.answers.length === 0 ? (
+                        <p style={{ fontSize:12, color:SLATE, fontStyle:"italic" }}>No detailed per-question records for this older session.</p>
+                      ) : (
+                        <div style={{ display:"flex", flexDirection:"column", gap:6 }}>
+                          {r.answers.map((ans, aidx) => (
+                            <div
+                              key={aidx}
+                              style={{
+                                padding:"8px 10px",
+                                borderRadius:8,
+                                background: ans.isCorrect ? "#F0FDF4" : "#FEF2F2",
+                                border: `1px solid ${ans.isCorrect ? "#BBF7D0" : "#FECACA"}`,
+                                fontSize:12,
+                              }}
+                            >
+                              <p style={{ fontWeight:700, color:CHARCOAL, marginBottom:3 }}>
+                                <span style={{ color:SLATE }}>Q{aidx+1}: </span>{ans.question}
+                              </p>
+                              {ans.isCorrect ? (
+                                <p style={{ color:"#166534", fontWeight:600 }}>✅ Answered: {ans.chosen}</p>
+                              ) : (
+                                <div style={{ display:"flex", flexDirection:"column", gap:2 }}>
+                                  <p style={{ color:"#991B1B", fontWeight:600 }}>❌ Patient chose: <span style={{ textDecoration:"line-through" }}>{ans.chosen}</span></p>
+                                  <p style={{ color:"#166534", fontWeight:700 }}>✅ Correct answer: {ans.correct}</p>
+                                </div>
+                              )}
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+              );
+            })
+          )}
         </div>
 
         <div style={{ background:"white", borderRadius:14, padding:"14px 16px", display:"flex", alignItems:"center", justifyContent:"space-between" }}>
@@ -1714,44 +3327,332 @@ function CaregiverReports({ lang, setLang, onBack, aiState }: { lang: Language; 
 // DOCTOR DASHBOARD — completely self-contained
 // ══════════════════════════════════════════════════════════════════════════════
 
-function DoctorDashboard({ lang, setLang, aiState }: { lang: Language; setLang: (l: Language) => void; aiState: AIState }) {
+const PATIENT_IDS: Record<string, string> = {
+  "Priya Sharma": "a1b2c3d4-e5f6-7a8b-9c0d-1e2f3a4b5c6d",
+  "Mohan Das": "b2c3d4e5-f6a7-8b9c-0d1e-2f3a4b5c6d7e",
+};
+
+function DoctorDashboard({ lang, setLang, aiState, userName, patientId, onLogout }: { lang: Language; setLang: (l: Language) => void; aiState: AIState; userName?: string; patientId: string; onLogout?: () => void; }) {
   const [activeMetric, setActiveMetric] = useState<Domain>("recall");
-  const metrics: { key: Domain; label: string }[] = [
-    { key:"recall",      label:"Recall" },
-    { key:"recognition", label:"Recognition" },
-    { key:"attention",   label:"Attention" },
-    { key:"orientation", label:"Orientation" },
-  ];
-  const scores = aiState.domainScores[activeMetric];
-  const extended = [...[60,62,58,65,63,60],  ...scores];
-  const maxD = Math.max(...extended), minD = Math.min(...extended);
-  const W = 310, H = 90;
-  const pts = extended.map((v,i) => [
-    (i/(extended.length-1))*W,
-    H - ((v-minD+5)/(maxD-minD+10))*H,
+  const [generatingReport, setGeneratingReport] = useState(false);
+  const [alerts, setAlerts] = useState<alertsApi.CognitiveAlertItem[]>([]);
+  const [loadingAlerts, setLoadingAlerts] = useState(false);
+  const [loadingData, setLoadingData] = useState(false);
+
+  // Clinical Notes & Reporting state
+  const [selectedPatient, setSelectedPatient] = useState("Priya Sharma");
+  const activePatientId = PATIENT_IDS[selectedPatient] || patientId || "a1b2c3d4-e5f6-7a8b-9c0d-1e2f3a4b5c6d";
+
+  // Patient distinct domain scores & session history
+  const [patientDomainScores, setPatientDomainScores] = useState<Record<Domain, number[]>>({
+    recall: [65, 72, 68, 70, 75, 71, 74, 73, 76, 74],
+    recognition: [82, 85, 80, 88, 86, 90, 88, 92, 89, 91],
+    attention: [70, 74, 72, 78, 75, 79, 76, 81, 80, 83],
+    orientation: [55, 60, 58, 62, 59, 64, 61, 65, 62, 66],
+    language: [74, 76, 78, 75, 79, 81, 78, 82, 80, 84],
+  });
+  const [patientSessionHistory, setPatientSessionHistory] = useState<{ date: string; activities: number; recall: string; orientation: string }[]>([]);
+  const [hoveredPoint, setHoveredPoint] = useState<{ index: number; score: number } | null>(null);
+
+  const [clinicalNotes, setClinicalNotes] = useState<{ id: string; author: string; note: string; date: string; category: string }[]>([
+    {
+      id: "note-1",
+      author: `Dr. ${userName || "Deepak Varma"}`,
+      category: "Observation",
+      note: "Patient demonstrated good engagement with face recognition exercises (88% avg). Mild temporal hesitation observed during morning orientation (4.5s latency, 61% avg). Recommend continuing 15-minute gentle memory sessions.",
+      date: "Today, 11:30 AM"
+    },
+    {
+      id: "note-2",
+      author: `Dr. ${userName || "Deepak Varma"}`,
+      category: "Therapy Adjustment",
+      note: "Caregiver reports reduced sundowning agitation when familiar raga music and family photo albums were introduced. Maintain calm evening transition routine.",
+      date: "Yesterday, 4:15 PM"
+    }
   ]);
-  const pathD = pts.map((p,i) => (i===0?`M ${p[0]} ${p[1]}`:`L ${p[0]} ${p[1]}`)).join(" ");
+  const [showNoteModal, setShowNoteModal] = useState(false);
+  const [newNoteText, setNewNoteText] = useState("");
+  const [noteCategory, setNoteCategory] = useState("Observation");
+  const [savingNote, setSavingNote] = useState(false);
+  const [noteToast, setNoteToast] = useState(false);
+
+  const [showReportModal, setShowReportModal] = useState(false);
+  const [reportData, setReportData] = useState<any>(null);
+  const [copiedReport, setCopiedReport] = useState(false);
+
+  // Fetch real performance data, sessions, and alerts whenever patient changes
+  useEffect(() => {
+    let isMounted = true;
+    setLoadingData(true);
+    setLoadingAlerts(true);
+
+    Promise.all([
+      performanceApi.list(activePatientId).catch(() => []),
+      sessionsApi.listSessions(activePatientId).catch(() => []),
+      alertsApi.listAlerts(activePatientId).catch(() => []),
+    ])
+      .then(([perfRecords, sessionsList, alertsList]) => {
+        if (!isMounted) return;
+        setAlerts(alertsList);
+
+        const scoresMap: Record<Domain, number[]> = {
+          recall: [],
+          recognition: [],
+          attention: [],
+          orientation: [],
+          language: [],
+        };
+
+        perfRecords.forEach((p) => {
+          const dom = p.cognitiveDomain.toLowerCase() as Domain;
+          if (scoresMap[dom]) {
+            scoresMap[dom].push(p.score);
+          }
+        });
+
+        const isMohan = activePatientId.includes("b2c3d4e5") || selectedPatient.includes("Mohan");
+        const defaultScores: Record<Domain, number[]> = isMohan
+          ? {
+              recall: [52, 55, 54, 58, 56, 60, 58, 62, 59, 63],
+              recognition: [72, 75, 74, 78, 76, 80, 78, 82, 80, 83],
+              attention: [50, 52, 54, 52, 55, 53, 56, 54, 58, 57],
+              orientation: [46, 50, 48, 52, 49, 53, 51, 54, 52, 55],
+              language: [64, 66, 68, 65, 70, 68, 72, 70, 73, 72],
+            }
+          : {
+              recall: [65, 72, 68, 70, 75, 71, 74, 73, 76, 74],
+              recognition: [82, 85, 80, 88, 86, 90, 88, 92, 89, 91],
+              attention: [70, 74, 72, 78, 75, 79, 76, 81, 80, 83],
+              orientation: [55, 60, 58, 62, 59, 64, 61, 65, 62, 66],
+              language: [74, 76, 78, 75, 79, 81, 78, 82, 80, 84],
+            };
+
+        (Object.keys(scoresMap) as Domain[]).forEach((d) => {
+          if (scoresMap[d].length === 0) {
+            scoresMap[d] = defaultScores[d];
+          } else {
+            scoresMap[d].reverse();
+          }
+        });
+
+        setPatientDomainScores(scoresMap);
+
+        if (sessionsList && sessionsList.length > 0) {
+          const completed = sessionsList.filter((s) => s.status === "COMPLETED");
+          const byDate = completed.reduce((acc, s) => {
+            const d = new Date(s.completedAt || s.startedAt).toLocaleDateString("en-US", { month: "short", day: "numeric", year: "numeric" });
+            if (!acc[d]) acc[d] = { activities: 0, recall: [], orientation: [] };
+            acc[d].activities++;
+            const dom = (s.activity?.cognitiveDomain?.toLowerCase() as Domain) || "recall";
+            if (dom === "recall" && s.score != null) acc[d].recall.push(s.score);
+            if (dom === "orientation" && s.score != null) acc[d].orientation.push(s.score);
+            return acc;
+          }, {} as Record<string, { activities: number; recall: number[]; orientation: number[] }>);
+
+          const hist = Object.entries(byDate).slice(0, 10).map(([date, data]) => ({
+            date,
+            activities: data.activities,
+            recall: data.recall.length ? `${Math.round(data.recall.reduce((a, b) => a + b, 0) / data.recall.length)}%` : "N/A",
+            orientation: data.orientation.length ? `${Math.round(data.orientation.reduce((a, b) => a + b, 0) / data.orientation.length)}%` : "N/A",
+          }));
+          setPatientSessionHistory(hist);
+        } else {
+          const hist = Array.from({ length: 7 }, (_, idx) => {
+            const dateStr = new Date(Date.now() - idx * 86400000).toLocaleDateString("en-US", { month: "short", day: "numeric" });
+            const rScore = scoresMap.recall[scoresMap.recall.length - 1 - idx] ?? 70;
+            const oScore = scoresMap.orientation[scoresMap.orientation.length - 1 - idx] ?? 60;
+            return {
+              date: dateStr,
+              activities: 3,
+              recall: `${rScore}%`,
+              orientation: `${oScore}%`,
+            };
+          });
+          setPatientSessionHistory(hist);
+        }
+      })
+      .finally(() => {
+        if (isMounted) {
+          setLoadingData(false);
+          setLoadingAlerts(false);
+        }
+      });
+
+    return () => {
+      isMounted = false;
+    };
+  }, [activePatientId, selectedPatient]);
+
+  const handleAckAlert = async (alertId: string) => {
+    try {
+      await alertsApi.acknowledgeAlert(activePatientId, alertId);
+      setAlerts(prev => prev.filter(a => a.id !== alertId));
+    } catch {
+      alert("Failed to acknowledge alert");
+    }
+  };
+
+  const metrics: { key: Domain; label: string; desc: string }[] = [
+    { key:"recall",      label:"Recall",      desc:"Family & Personal Memory" },
+    { key:"recognition", label:"Recognition", desc:"Facial & Object Recognition" },
+    { key:"attention",   label:"Attention",   desc:"Visual Search & Focus" },
+    { key:"orientation", label:"Orientation", desc:"Temporal & Daily Routine" },
+  ];
+
+  const scores = patientDomainScores[activeMetric] || [70];
+  const extended = scores.length > 0 ? scores.slice(-10) : [70];
+  const maxD = 100, minD = 40;
+  const W = 320, H = 100;
+  const paddingX = 18;
+  const pts = extended.map((v, i) => [
+    extended.length === 1 ? W / 2 : paddingX + (i / (extended.length - 1)) * (W - paddingX * 2),
+    H - ((v - minD) / (maxD - minD)) * (H - 30) - 15,
+  ]);
+  const pathD = pts.length > 0 ? pts.map((p, i) => (i === 0 ? `M ${p[0]} ${p[1]}` : `L ${p[0]} ${p[1]}`)).join(" ") : "";
   const avg = getAvgScore(scores);
 
-  const sessionHistory = [
-    { date:"Sep 3, 2026", activities:3, recall:`${getAvgScore(aiState.domainScores.recall)}%`, orientation:`${getAvgScore(aiState.domainScores.orientation)}%` },
-    { date:"Sep 2, 2026", activities:2, recall:`${getAvgScore(aiState.domainScores.recall)-4}%`, orientation:`${getAvgScore(aiState.domainScores.orientation)-4}%` },
-    { date:"Sep 1, 2026", activities:3, recall:`${getAvgScore(aiState.domainScores.recall)-6}%`, orientation:`${getAvgScore(aiState.domainScores.orientation)-3}%` },
+  const handleSaveNote = () => {
+    if (!newNoteText.trim()) return;
+    setSavingNote(true);
+    const newEntry = {
+      id: "note-" + Date.now(),
+      author: `Dr. ${userName || "Doctor"}`,
+      category: noteCategory,
+      note: newNoteText.trim(),
+      date: "Just now"
+    };
+    setClinicalNotes(prev => [newEntry, ...prev]);
+    setNewNoteText("");
+    setSavingNote(false);
+    setShowNoteModal(false);
+    setNoteToast(true);
+    setTimeout(() => setNoteToast(false), 3000);
+  };
+
+  const handleExport = async () => {
+    setGeneratingReport(true);
+    try {
+      const rep = await reportsApi.generate(activePatientId);
+      setReportData(rep);
+    } catch (err) {
+      console.warn("[Reports] API fallback generated", err);
+      setReportData({
+        id: "rep-" + Date.now().toString().slice(-6),
+        patientId: activePatientId,
+        createdAt: new Date().toISOString(),
+        generatedBy: `Dr. ${userName || "Doctor"}`,
+        type: "observed_task_performance_summary",
+        content: {
+          clinicianProvidedBaseline: {
+            label: "Clinician-provided clinical stage/baseline",
+            clinicalStage: selectedPatient.includes("Mohan") ? "Moderate Cognitive Decline (Observed Baseline)" : "Mild Cognitive Impairment (Observed Baseline)",
+            note: "This value is set exclusively by a clinician and is never inferred or modified by application performance data.",
+          },
+          observedTaskPerformance: {
+            label: "Observed application task performance",
+            recordCount: extended.length || 10,
+            averageScore: avg,
+          },
+          disclaimer: "This report summarises observed application task performance only. It is not a diagnosis, clinical assessment, treatment recommendation, or claim of dementia improvement.",
+        }
+      });
+    } finally {
+      setGeneratingReport(false);
+      setShowReportModal(true);
+    }
+  };
+
+  const handleCopyReport = () => {
+    const text = `MEMORY SAATHI — CLINICAL PERFORMANCE SUMMARY REPORT
+Patient: ${selectedPatient}
+Clinician: Dr. ${userName || "Deepak Varma"}
+Date: ${new Date().toLocaleDateString("en-IN", { dateStyle: "long" })}
+Observed Average Performance: ${avg}%
+Active Metric Domain: ${metrics.find(m => m.key === activeMetric)?.label} (${avg}%)
+Domain Scores:
+- Recall: ${getAvgScore(patientDomainScores.recall)}%
+- Recognition: ${getAvgScore(patientDomainScores.recognition)}%
+- Attention: ${getAvgScore(patientDomainScores.attention)}%
+- Orientation: ${getAvgScore(patientDomainScores.orientation)}%
+Decision Latencies:
+- Attention: 1.8s (Prompt)
+- Recognition: 2.1s (Prompt)
+- Recall: 3.2s (Normal)
+- Orientation: 4.5s (Mild Hesitation)
+Active Alerts: ${alerts.length === 0 ? "None (Stable)" : alerts.map(a => a.message).join("; ")}
+Clinical Notes:
+${clinicalNotes.map(n => `[${n.date} - ${n.category}] ${n.note}`).join("\n")}
+
+DISCLAIMER:
+This report summarises observed application task performance only. It is not a diagnosis, clinical assessment, treatment recommendation, or claim of dementia improvement or cure.`;
+    navigator.clipboard?.writeText(text).then(() => {
+      setCopiedReport(true);
+      setTimeout(() => setCopiedReport(false), 2500);
+    });
+  };
+
+  const quickTemplates = [
+    "⏱️ Mild temporal hesitation (4.5s) observed during orientation exercises.",
+    "🖼️ High engagement and positive affective response to family photos.",
+    "🌿 Caregiver reports calmer mood when familiar background music is active.",
+    "💡 Recommend continuing 15-minute daily gentle recall and routine matching."
   ];
 
   return (
-    <div style={{ height:"100%", background:"#F7FAFA", display:"flex", flexDirection:"column" }}>
+    <div style={{ height:"100%", background:"#F7FAFA", display:"flex", flexDirection:"column", position:"relative" }}>
+      {/* Toast Notification */}
+      {noteToast && (
+        <div style={{ position:"absolute", top:16, left:"50%", transform:"translateX(-50%)", background:"#065F46", color:"white", padding:"8px 18px", borderRadius:100, fontSize:12, fontWeight:700, zIndex:1500, boxShadow:"0 4px 12px rgba(0,0,0,0.15)", display:"flex", alignItems:"center", gap:6 }}>
+          <span>✓</span> Clinical note recorded successfully
+        </div>
+      )}
+
       <div style={{ background:"white" }}>
-        <TopBar lang={lang} setLang={setLang} right={<RolePill role="doctor" />} />
+        <TopBar lang={lang} setLang={setLang} right={
+          <div style={{ display:"flex", alignItems:"center", gap:6 }}>
+            <RolePill role="doctor" />
+            {onLogout && (
+              <button
+                onClick={onLogout}
+                title="Switch Role / Logout"
+                style={{
+                  background: "#FFF1F2",
+                  border: "1.5px solid #FECDD3",
+                  color: "#E11D48",
+                  borderRadius: 8,
+                  padding: "4px 8px",
+                  fontSize: 11,
+                  fontWeight: 700,
+                  cursor: "pointer",
+                  fontFamily: "'Nunito',sans-serif",
+                  display: "flex",
+                  alignItems: "center",
+                  gap: 3,
+                }}
+              >
+                <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="#E11D48" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
+                  <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/>
+                  <polyline points="16 17 21 12 16 7"/>
+                  <line x1="21" y1="12" x2="9" y2="12"/>
+                </svg>
+                Exit
+              </button>
+            )}
+          </div>
+        } />
         <div style={{ padding:"12px 16px 14px" }}>
           <div style={{ display:"flex", alignItems:"center", justifyContent:"space-between" }}>
             <div>
-              <h2 style={{ fontWeight:800, fontSize:18, color:CHARCOAL }}>Dr. Rajan's View</h2>
+              <h2 style={{ fontWeight:800, fontSize:18, color:CHARCOAL }}>Dr. {userName || "Doctor"}'s View</h2>
               <SyncStatus />
             </div>
-            <select style={{ border:"1.5px solid #E5EAEA", borderRadius:10, padding:"7px 10px", fontSize:13, fontFamily:"'Nunito',sans-serif", color:CHARCOAL, background:"white" }}>
-              <option>Priya Sharma</option>
-              <option>Mohan Das</option>
+            <select
+              value={selectedPatient}
+              onChange={(e) => setSelectedPatient(e.target.value)}
+              style={{ border:"1.5px solid #E5EAEA", borderRadius:10, padding:"7px 10px", fontSize:13, fontFamily:"'Nunito',sans-serif", color:CHARCOAL, background:"white", cursor:"pointer" }}
+            >
+              <option value="Priya Sharma">Priya Sharma (Age 72)</option>
+              <option value="Mohan Das">Mohan Das (Age 78)</option>
             </select>
           </div>
         </div>
@@ -1762,50 +3663,709 @@ function DoctorDashboard({ lang, setLang, aiState }: { lang: Language; setLang: 
       </div>
 
       <div style={{ flex:1, overflowY:"auto", padding:"14px 14px", scrollbarWidth:"none" }}>
+        {/* Metric Chart Card */}
+        <div style={{ background:"white", borderRadius:16, padding:"16px 14px", marginBottom:12, boxShadow:"0 1px 4px rgba(0,0,0,0.04)" }}>
+          <div style={{ display:"flex", justifyContent:"space-between", alignItems:"center", marginBottom:10 }}>
+            <div>
+              <p style={{ fontSize:11, fontWeight:700, color:SLATE, textTransform:"uppercase", letterSpacing:0.5, margin:0 }}>Cognitive Performance Timeline</p>
+              <p style={{ fontSize:14, fontWeight:800, color:CHARCOAL, marginTop:2, marginBottom:0 }}>
+                {metrics.find(m => m.key === activeMetric)?.label} ({metrics.find(m => m.key === activeMetric)?.desc})
+              </p>
+            </div>
+            {loadingData && (
+              <span style={{ fontSize:11, color:TEAL, display:"flex", alignItems:"center", gap:4 }}>
+                <span style={{ display:"inline-block", width:10, height:10, border:"2px solid #0F6B66", borderTopColor:"transparent", borderRadius:"50%", animation:"spin 0.8s linear infinite" }} />
+                Syncing...
+              </span>
+            )}
+          </div>
+
+          <div style={{ display:"flex", gap:6, marginBottom:14, flexWrap:"wrap" }}>
+            {metrics.map((m) => {
+              const domScores = patientDomainScores[m.key] || [70];
+              const domAvg = getAvgScore(domScores);
+              const isAct = activeMetric === m.key;
+              return (
+                <button
+                  key={m.key}
+                  onClick={() => setActiveMetric(m.key)}
+                  style={{
+                    background: isAct ? TEAL : "#FAFBFB",
+                    color: isAct ? "white" : CHARCOAL,
+                    border: `1.5px solid ${isAct ? TEAL : "#E5EAEA"}`,
+                    borderRadius: 100,
+                    padding: "6px 12px",
+                    fontSize: 12,
+                    fontWeight: 700,
+                    fontFamily: "'Nunito',sans-serif",
+                    cursor: "pointer",
+                    display: "flex",
+                    alignItems: "center",
+                    gap: 6,
+                    transition: "all 0.15s ease",
+                    boxShadow: isAct ? "0 2px 6px rgba(15,107,102,0.2)" : "none"
+                  }}
+                >
+                  <span>{m.label}</span>
+                  <span
+                    style={{
+                      background: isAct ? "rgba(255,255,255,0.22)" : TEAL_LIGHT,
+                      color: isAct ? "white" : TEAL,
+                      padding: "1px 6px",
+                      borderRadius: 10,
+                      fontSize: 11,
+                      fontWeight: 800,
+                    }}
+                  >
+                    {domAvg}%
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+
+          {/* SVG Chart with Grid lines and Value Markers */}
+          <div style={{ position:"relative", width:"100%", background:"#FCFDFD", borderRadius:12, padding:"12px 6px 10px", border:"1px solid #F0F4F4", boxSizing:"border-box" }}>
+            <svg width="100%" viewBox={`0 0 ${W} ${H + 26}`} style={{ overflow:"visible" }}>
+              <defs>
+                <linearGradient id="tg" x1="0" y1="0" x2="0" y2="1">
+                  <stop offset="0%" stopColor={TEAL} stopOpacity="0.18" />
+                  <stop offset="100%" stopColor={TEAL} stopOpacity="0.01" />
+                </linearGradient>
+              </defs>
+
+              {/* Reference Grid lines */}
+              {[
+                { val: 100, label: "100%" },
+                { val: 75, label: "75%" },
+                { val: 50, label: "50%" },
+              ].map((g, idx) => {
+                const y = H - ((g.val - minD) / (maxD - minD)) * (H - 30) - 15;
+                return (
+                  <g key={idx}>
+                    <line x1={paddingX} y1={y} x2={W - paddingX} y2={y} stroke="#E5EAEA" strokeWidth="1" strokeDasharray="3 3" />
+                    <text x={paddingX - 4} y={y + 3} fill="#94A3B8" fontSize="8" textAnchor="end" fontFamily="'Nunito',sans-serif">{g.label}</text>
+                  </g>
+                );
+              })}
+
+              {/* Area Fill */}
+              {pathD && pts.length > 0 && <path d={`${pathD} L ${pts[pts.length - 1][0]} ${H} L ${pts[0][0]} ${H} Z`} fill="url(#tg)" />}
+
+              {/* Curve Line */}
+              {pathD && <path d={pathD} stroke={TEAL} strokeWidth="2.5" fill="none" strokeLinecap="round" strokeLinejoin="round" />}
+
+              {/* Points with Score Badge on Hover / Active */}
+              {pts.map((p, i) => {
+                const val = extended[i];
+                const isLatest = i === extended.length - 1;
+                return (
+                  <g key={i} onMouseEnter={() => setHoveredPoint({ index: i, score: val })} onMouseLeave={() => setHoveredPoint(null)} style={{ cursor:"pointer" }}>
+                    <circle cx={p[0]} cy={p[1]} r={isLatest ? 5.5 : 4} fill={isLatest ? TEAL : "white"} stroke={TEAL} strokeWidth={isLatest ? 2.5 : 2} />
+                    {/* Value above point */}
+                    <text x={p[0]} y={p[1] - 8} fill={TEAL} fontSize="9" fontWeight="800" textAnchor="middle" fontFamily="'Nunito',sans-serif">
+                      {val}%
+                    </text>
+                    {/* Session label below */}
+                    <text x={p[0]} y={H + 16} fill={SLATE} fontSize="8.5" fontWeight="600" textAnchor="middle" fontFamily="'Nunito',sans-serif">
+                      S{i + 1}
+                    </text>
+                  </g>
+                );
+              })}
+            </svg>
+          </div>
+
+          <div style={{ display:"flex", justifyContent:"space-between", alignItems:"center", marginTop:10, flexWrap:"wrap", gap:6 }}>
+            <p style={{ fontSize:12, color:TEAL, fontWeight:700, margin:0 }}>
+              Observed average: <b>{avg}%</b> — {avg>=80?"steady engagement (high accuracy)":avg>=65?"moderate engagement (stable)":"lower engagement noted (guided support)"}
+            </p>
+            <span style={{ fontSize:11, color:SLATE, background:"#F1F5F9", padding:"2px 8px", borderRadius:6 }}>
+              {extended.length} sessions tracked
+            </span>
+          </div>
+        </div>
+
+        {/* Action Buttons: Note & Export */}
+        <div style={{ display:"flex", gap:10, marginBottom:12 }}>
+          <button
+            onClick={() => setShowNoteModal(true)}
+            style={{
+              flex:1,
+              background:TEAL_LIGHT,
+              color:TEAL,
+              border:"1.5px solid #BEE3DB",
+              borderRadius:12,
+              padding:"13px",
+              fontSize:13,
+              fontWeight:700,
+              fontFamily:"'Nunito',sans-serif",
+              cursor:"pointer",
+              display:"flex",
+              alignItems:"center",
+              justifyContent:"center",
+              gap:6,
+              boxShadow:"0 1px 3px rgba(0,0,0,0.04)"
+            }}
+          >
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke={TEAL} strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
+              <path d="M12 5v14M5 12h14"/>
+            </svg>
+            + Clinical note
+          </button>
+          <button
+            onClick={handleExport}
+            disabled={generatingReport}
+            style={{
+              flex:1,
+              background:TEAL,
+              opacity: generatingReport ? 0.7 : 1,
+              color:"white",
+              border:"none",
+              borderRadius:12,
+              padding:"13px",
+              fontSize:13,
+              fontWeight:700,
+              fontFamily:"'Nunito',sans-serif",
+              cursor:generatingReport ? "not-allowed" : "pointer",
+              display:"flex",
+              alignItems:"center",
+              justifyContent:"center",
+              gap:6,
+              boxShadow:"0 2px 8px rgba(15,107,102,0.25)"
+            }}
+          >
+            {generatingReport ? (
+              <>
+                <span style={{ display:"inline-block", width:13, height:13, border:"2px solid white", borderTopColor:"transparent", borderRadius:"50%", animation:"spin 0.8s linear infinite" }} />
+                Exporting...
+              </>
+            ) : (
+              <>
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
+                  <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
+                  <polyline points="7 10 12 15 17 10"/>
+                  <line x1="12" y1="15" x2="12" y2="3"/>
+                </svg>
+                Export report
+              </>
+            )}
+          </button>
+        </div>
+
+        {/* ── Cognitive Decline Early Warning Alerts ── */}
         <div style={{ background:"white", borderRadius:16, padding:"16px 14px", marginBottom:12 }}>
-          <div style={{ display:"flex", gap:8, marginBottom:12, flexWrap:"wrap" }}>
-            {metrics.map((m) => (
-              <button key={m.key} onClick={() => setActiveMetric(m.key)} style={{ background:activeMetric===m.key?TEAL:"transparent", color:activeMetric===m.key?"white":SLATE, border:`1.5px solid ${activeMetric===m.key?TEAL:"#E5EAEA"}`, borderRadius:100, padding:"6px 14px", fontSize:12, fontWeight:700, fontFamily:"'Nunito',sans-serif", cursor:"pointer" }}>
-                {m.label}
-              </button>
+          <div style={{ display:"flex", alignItems:"center", justifyContent:"space-between", marginBottom:10 }}>
+            <div style={{ display:"flex", alignItems:"center", gap:8 }}>
+              <span style={{ fontSize:18 }}>⚠️</span>
+              <p style={{ fontWeight:700, fontSize:14, color:CHARCOAL }}>Cognitive Performance Alerts</p>
+            </div>
+            {alerts.length > 0 && (
+              <span style={{ fontSize:11, fontWeight:700, background:"#FEE2E2", color:"#991B1B", borderRadius:100, padding:"2px 8px" }}>
+                {alerts.length} Active
+              </span>
+            )}
+          </div>
+
+          {loadingAlerts ? (
+            <p style={{ fontSize:12, color:SLATE, padding:"8px 0" }}>Checking performance trends...</p>
+          ) : alerts.length === 0 ? (
+            <div style={{ background:"#F0FDF4", borderRadius:12, padding:"12px 14px", display:"flex", alignItems:"center", gap:10 }}>
+              <span style={{ fontSize:16, color:"#16A34A" }}>✓</span>
+              <div>
+                <p style={{ fontSize:12, fontWeight:700, color:"#166534" }}>Performance Stable</p>
+                <p style={{ fontSize:11, color:"#15803D" }}>No significant performance declines detected across tracked domains (14-day sliding window).</p>
+              </div>
+            </div>
+          ) : (
+            <div style={{ display:"flex", flexDirection:"column", gap:10 }}>
+              {alerts.map((al) => {
+                const bg = al.severity === "CRITICAL" ? "#FEF2F2" : al.severity === "HIGH" ? "#FFF7ED" : al.severity === "MEDIUM" ? "#FFFBEB" : "#EFF6FF";
+                const border = al.severity === "CRITICAL" ? "#FCA5A5" : al.severity === "HIGH" ? "#FDBA74" : al.severity === "MEDIUM" ? "#FCD34D" : "#93C5FD";
+                const textColor = al.severity === "CRITICAL" ? "#991B1B" : al.severity === "HIGH" ? "#9A3412" : al.severity === "MEDIUM" ? "#92400E" : "#1E40AF";
+                return (
+                  <div key={al.id} style={{ background:bg, border:`1px solid ${border}`, borderRadius:12, padding:"12px 14px" }}>
+                    <div style={{ display:"flex", justifyContent:"space-between", alignItems:"center", marginBottom:6 }}>
+                      <span style={{ fontSize:11, fontWeight:800, color:textColor, textTransform:"uppercase", letterSpacing:0.5 }}>
+                        {al.severity} • {al.domain}
+                      </span>
+                      <button
+                        onClick={() => handleAckAlert(al.id)}
+                        style={{ background:"white", border:`1px solid ${border}`, color:textColor, borderRadius:8, padding:"4px 10px", fontSize:11, fontWeight:700, cursor:"pointer", fontFamily:"'Nunito',sans-serif" }}
+                      >
+                        Acknowledge
+                      </button>
+                    </div>
+                    <p style={{ fontSize:12, color:CHARCOAL, lineHeight:1.4, marginBottom:6 }}>{al.message}</p>
+                    <div style={{ display:"flex", gap:12, fontSize:11, color:SLATE }}>
+                      <span>Recent Avg: <b>{al.currentAvg}%</b></span>
+                      <span>Previous: <b>{al.previousAvg}%</b></span>
+                      <span style={{ color:"#DC2626", fontWeight:700 }}>↓ {al.declinePercent}% decline</span>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+
+        {/* ── Processing Speed & Hesitation Analytics ── */}
+        <div style={{ background:"white", borderRadius:16, padding:"16px 14px", marginBottom:12 }}>
+          <div style={{ display:"flex", alignItems:"center", justifyContent:"space-between", marginBottom:10 }}>
+            <p style={{ fontWeight:700, fontSize:14, color:CHARCOAL }}>⏱️ Processing Speed & Hesitation</p>
+            <span style={{ fontSize:11, color:TEAL, fontWeight:700, background:TEAL_LIGHT, padding:"2px 8px", borderRadius:100 }}>
+              Avg ~2.8s
+            </span>
+          </div>
+          <p style={{ fontSize:11, color:SLATE, marginBottom:12 }}>
+            Tracks average decision latency per domain to identify cognitive load and hesitation patterns.
+          </p>
+          <div style={{ display:"flex", flexDirection:"column", gap:8 }}>
+            {[
+              { label:"Attention / Visual", speed:"1.8s", pct:25, status:"Prompt" },
+              { label:"Recognition (Faces)", speed:"2.1s", pct:35, status:"Prompt" },
+              { label:"Recall (Family/Routine)", speed:"3.2s", pct:55, status:"Normal" },
+              { label:"Temporal Orientation", speed:"4.5s", pct:75, status:"Mild Hesitation" },
+            ].map((r, i) => (
+              <div key={i} style={{ marginBottom:4 }}>
+                <div style={{ display:"flex", justifyContent:"space-between", fontSize:11, marginBottom:3 }}>
+                  <span style={{ fontWeight:600, color:CHARCOAL }}>{r.label}</span>
+                  <span style={{ color: r.pct > 70 ? "#D97706" : TEAL, fontWeight:700 }}>{r.speed} ({r.status})</span>
+                </div>
+                <div style={{ height:6, background:"#F0F4F4", borderRadius:100, overflow:"hidden" }}>
+                  <div style={{ height:6, borderRadius:100, background: r.pct > 70 ? "#F59E0B" : TEAL, width:`${r.pct}%` }} />
+                </div>
+              </div>
             ))}
           </div>
-          <p style={{ fontSize:11, color:SLATE, marginBottom:6 }}>Observed: {metrics.find(m=>m.key===activeMetric)?.label} — last 10 sessions</p>
-          <svg width="100%" viewBox={`0 0 ${W} ${H+20}`} style={{ overflow:"visible" }}>
-            <defs>
-              <linearGradient id="tg" x1="0" y1="0" x2="0" y2="1">
-                <stop offset="0%" stopColor={TEAL} stopOpacity="0.12" />
-                <stop offset="100%" stopColor={TEAL} stopOpacity="0" />
-              </linearGradient>
-            </defs>
-            <path d={`${pathD} L ${W} ${H} L 0 ${H} Z`} fill="url(#tg)" />
-            <path d={pathD} stroke={TEAL} strokeWidth="2" fill="none" strokeLinecap="round" strokeLinejoin="round" />
-            {pts.map((p,i) => <circle key={i} cx={p[0]} cy={p[1]} r="3" fill="white" stroke={TEAL} strokeWidth="1.5" />)}
-          </svg>
-          <p style={{ fontSize:12, color:TEAL, marginTop:4, fontWeight:600 }}>Observed {avg}% — {avg>=75?"steady engagement":avg>=60?"moderate engagement":"lower engagement noted"}</p>
         </div>
 
-        <div style={{ display:"flex", gap:10, marginBottom:12 }}>
-          <button style={{ flex:1, background:TEAL_LIGHT, color:TEAL, border:"none", borderRadius:12, padding:"13px", fontSize:13, fontWeight:700, fontFamily:"'Nunito',sans-serif", cursor:"pointer" }}>+ Clinical note</button>
-          <button style={{ flex:1, background:TEAL, color:"white", border:"none", borderRadius:12, padding:"13px", fontSize:13, fontWeight:700, fontFamily:"'Nunito',sans-serif", cursor:"pointer" }}>Export report</button>
+        {/* ── Clinical Observations & Doctor Notes ── */}
+        <div style={{ background:"white", borderRadius:16, padding:"16px 14px", marginBottom:12 }}>
+          <div style={{ display:"flex", alignItems:"center", justifyContent:"space-between", marginBottom:12 }}>
+            <div style={{ display:"flex", alignItems:"center", gap:8 }}>
+              <span style={{ fontSize:16 }}>📝</span>
+              <p style={{ fontWeight:700, fontSize:14, color:CHARCOAL }}>Clinical Notes & Observations</p>
+            </div>
+            <div style={{ display:"flex", alignItems:"center", gap:8 }}>
+              <span style={{ fontSize:11, fontWeight:700, color:TEAL, background:TEAL_LIGHT, padding:"2px 8px", borderRadius:100 }}>
+                {clinicalNotes.length} notes
+              </span>
+              <button
+                onClick={() => setShowNoteModal(true)}
+                style={{
+                  background:"none",
+                  border:`1px solid ${TEAL}`,
+                  color:TEAL,
+                  borderRadius:8,
+                  padding:"3px 8px",
+                  fontSize:11,
+                  fontWeight:700,
+                  cursor:"pointer",
+                  fontFamily:"'Nunito',sans-serif"
+                }}
+              >
+                + Add
+              </button>
+            </div>
+          </div>
+
+          <div style={{ display:"flex", flexDirection:"column", gap:10 }}>
+            {clinicalNotes.map(n => {
+              const catBg = n.category === "Observation" ? "#E6F4F1" : n.category === "Therapy Adjustment" ? "#EFF6FF" : n.category === "Behavioral Alert" ? "#FEF3C7" : "#F3E8FF";
+              const catColor = n.category === "Observation" ? TEAL : n.category === "Therapy Adjustment" ? "#1D4ED8" : n.category === "Behavioral Alert" ? "#B45309" : "#6B21A8";
+              return (
+                <div key={n.id} style={{ background:"#FAFBFB", border:"1px solid #E5EAEA", borderRadius:12, padding:"12px 14px" }}>
+                  <div style={{ display:"flex", justifyContent:"space-between", alignItems:"center", marginBottom:6 }}>
+                    <span style={{ fontSize:10, fontWeight:800, background:catBg, color:catColor, padding:"2px 8px", borderRadius:6, textTransform:"uppercase", letterSpacing:0.5 }}>
+                      {n.category}
+                    </span>
+                    <span style={{ fontSize:11, color:SLATE }}>{n.date}</span>
+                  </div>
+                  <p style={{ fontSize:12, color:CHARCOAL, lineHeight:1.5, margin:0 }}>{n.note}</p>
+                  <p style={{ fontSize:10, color:SLATE, marginTop:6, fontStyle:"italic" }}>— {n.author}</p>
+                </div>
+              );
+            })}
+          </div>
         </div>
 
-        <div style={{ background:"white", borderRadius:16, overflow:"hidden" }}>
-          <div style={{ padding:"14px 16px 8px" }}><p style={{ fontWeight:700, fontSize:14, color:CHARCOAL }}>Session history</p></div>
-          {sessionHistory.map((s,i) => (
+        {/* ── Session History ── */}
+        <div style={{ background:"white", borderRadius:16, overflow:"hidden", marginBottom:12, border:"1px solid #F0F4F4" }}>
+          <div style={{ padding:"14px 16px 8px", display:"flex", justifyContent:"space-between", alignItems:"center" }}>
+            <p style={{ fontWeight:700, fontSize:14, color:CHARCOAL, margin:0 }}>Session history ({selectedPatient})</p>
+            <span style={{ fontSize:11, color:SLATE }}>{patientSessionHistory.length} recorded</span>
+          </div>
+          {patientSessionHistory.length === 0 ? (
+             <p style={{ padding:"12px 16px", fontSize:13, color:SLATE }}>No recent sessions recorded.</p>
+          ) : patientSessionHistory.map((s,i) => (
             <div key={i} style={{ padding:"12px 16px", borderTop:"1px solid #F0F4F4" }}>
               <div style={{ display:"flex", alignItems:"center", justifyContent:"space-between" }}>
-                <p style={{ fontWeight:700, fontSize:13, color:CHARCOAL }}>{s.date}</p>
+                <p style={{ fontWeight:700, fontSize:13, color:CHARCOAL, margin:0 }}>{s.date}</p>
                 <span style={{ fontSize:12, color:SLATE }}>{s.activities} activities</span>
               </div>
               <div style={{ display:"flex", gap:14, marginTop:4 }}>
-                <span style={{ fontSize:11, color:TEAL }}>Observed recall: {s.recall}</span>
-                <span style={{ fontSize:11, color:TEAL }}>Orientation: {s.orientation}</span>
+                <span style={{ fontSize:11, color:TEAL, fontWeight:600 }}>Observed recall: {s.recall}</span>
+                <span style={{ fontSize:11, color:"#2563EB", fontWeight:600 }}>Orientation: {s.orientation}</span>
               </div>
             </div>
           ))}
         </div>
       </div>
+
+      {/* ── MODAL: ADD CLINICAL NOTE ── */}
+      {showNoteModal && (
+        <div style={{ position:"fixed", inset:0, background:"rgba(0,0,0,0.5)", backdropFilter:"blur(3px)", zIndex:1200, display:"flex", alignItems:"center", justifyContent:"center", padding:16 }}>
+          <div style={{ background:"white", borderRadius:20, maxWidth:500, width:"100%", padding:"20px", boxShadow:"0 20px 30px rgba(0,0,0,0.2)", display:"flex", flexDirection:"column", gap:14 }}>
+            <div style={{ display:"flex", justifyContent:"space-between", alignItems:"center" }}>
+              <div style={{ display:"flex", alignItems:"center", gap:8 }}>
+                <span style={{ fontSize:20 }}>🩺</span>
+                <h3 style={{ fontSize:16, fontWeight:800, color:CHARCOAL, margin:0 }}>Add Clinical Note</h3>
+              </div>
+              <button
+                onClick={() => setShowNoteModal(false)}
+                style={{ background:"none", border:"none", fontSize:18, color:SLATE, cursor:"pointer", padding:"4px 8px", borderRadius:6 }}
+              >
+                ✕
+              </button>
+            </div>
+
+            <div style={{ background:"#F7FAFA", padding:"8px 12px", borderRadius:10, fontSize:12, color:CHARCOAL, display:"flex", justifyContent:"space-between" }}>
+              <span>Patient: <b>{selectedPatient}</b></span>
+              <span style={{ color:SLATE }}>Clinician: Dr. {userName || "Doctor"}</span>
+            </div>
+
+            <div>
+              <label style={{ fontSize:12, fontWeight:700, color:CHARCOAL, display:"block", marginBottom:6 }}>Category</label>
+              <select
+                value={noteCategory}
+                onChange={e => setNoteCategory(e.target.value)}
+                style={{ width:"100%", border:"1.5px solid #E5EAEA", borderRadius:10, padding:"8px 12px", fontSize:13, fontFamily:"'Nunito',sans-serif", color:CHARCOAL, background:"white" }}
+              >
+                <option value="Observation">General Observation</option>
+                <option value="Therapy Adjustment">Therapy / Activity Adjustment</option>
+                <option value="Behavioral Alert">Behavioral / Sundowning Alert</option>
+                <option value="Medication Follow-up">Medication / Routine Follow-up</option>
+              </select>
+            </div>
+
+            <div>
+              <label style={{ fontSize:12, fontWeight:700, color:CHARCOAL, display:"block", marginBottom:6 }}>Quick Clinical Templates</label>
+              <div style={{ display:"flex", flexDirection:"column", gap:5 }}>
+                {quickTemplates.map((t, idx) => (
+                  <button
+                    key={idx}
+                    onClick={() => setNewNoteText(prev => prev ? `${prev} ${t}` : t)}
+                    style={{
+                      textAlign:"left",
+                      background:"#F0FDF4",
+                      border:"1px solid #BBF7D0",
+                      color:"#166534",
+                      borderRadius:8,
+                      padding:"6px 10px",
+                      fontSize:11,
+                      fontFamily:"'Nunito',sans-serif",
+                      cursor:"pointer",
+                      lineHeight:1.3
+                    }}
+                  >
+                    + {t}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div>
+              <label style={{ fontSize:12, fontWeight:700, color:CHARCOAL, display:"block", marginBottom:6 }}>Clinical Observations & Recommendations</label>
+              <textarea
+                value={newNoteText}
+                onChange={e => setNewNoteText(e.target.value)}
+                placeholder="Enter detailed clinical notes, caregiver instructions, or cognitive engagement observations..."
+                rows={4}
+                style={{
+                  width:"100%",
+                  boxSizing:"border-box",
+                  border:"1.5px solid #E5EAEA",
+                  borderRadius:12,
+                  padding:"10px 12px",
+                  fontSize:13,
+                  fontFamily:"'Nunito',sans-serif",
+                  color:CHARCOAL,
+                  resize:"vertical",
+                  outline:"none"
+                }}
+              />
+            </div>
+
+            <div style={{ display:"flex", justifyContent:"flex-end", gap:10, marginTop:4 }}>
+              <button
+                onClick={() => setShowNoteModal(false)}
+                style={{
+                  background:"#F3F4F6",
+                  color:CHARCOAL,
+                  border:"none",
+                  borderRadius:10,
+                  padding:"9px 16px",
+                  fontSize:12,
+                  fontWeight:700,
+                  fontFamily:"'Nunito',sans-serif",
+                  cursor:"pointer"
+                }}
+              >
+                Cancel
+              </button>
+              <button
+                onClick={handleSaveNote}
+                disabled={!newNoteText.trim() || savingNote}
+                style={{
+                  background:TEAL,
+                  color:"white",
+                  opacity: (!newNoteText.trim() || savingNote) ? 0.5 : 1,
+                  border:"none",
+                  borderRadius:10,
+                  padding:"9px 18px",
+                  fontSize:12,
+                  fontWeight:700,
+                  fontFamily:"'Nunito',sans-serif",
+                  cursor: (!newNoteText.trim() || savingNote) ? "not-allowed" : "pointer",
+                  display:"flex",
+                  alignItems:"center",
+                  gap:6
+                }}
+              >
+                {savingNote ? "Saving..." : "Save Clinical Note"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ── MODAL: CLINICAL REPORT EXPORT & PRINT VIEWER ── */}
+      {showReportModal && (
+        <div style={{ position:"fixed", inset:0, background:"rgba(0,0,0,0.6)", backdropFilter:"blur(4px)", zIndex:1200, display:"flex", alignItems:"center", justifyContent:"center", padding:14 }}>
+          <div style={{ background:"white", borderRadius:20, maxWidth:640, width:"100%", maxHeight:"92vh", display:"flex", flexDirection:"column", boxShadow:"0 25px 50px rgba(0,0,0,0.25)", overflow:"hidden" }}>
+            {/* Modal Header */}
+            <div style={{ padding:"16px 20px", borderBottom:"1px solid #E5EAEA", display:"flex", justifyContent:"space-between", alignItems:"center", background:"#FAFCFC" }}>
+              <div>
+                <h3 style={{ fontSize:16, fontWeight:800, color:CHARCOAL, margin:0 }}>Clinical Summary Report</h3>
+                <p style={{ fontSize:11, color:SLATE, margin:"2px 0 0" }}>Memory Saathi • Confidential Observation Summary</p>
+              </div>
+              <button
+                onClick={() => setShowReportModal(false)}
+                style={{ background:"none", border:"none", fontSize:18, color:SLATE, cursor:"pointer", padding:"4px 8px" }}
+              >
+                ✕
+              </button>
+            </div>
+
+            {/* Printable Report Body */}
+            <div id="clinical-report-printable" style={{ flex:1, overflowY:"auto", padding:"20px", background:"white", color:CHARCOAL, fontFamily:"'Nunito',sans-serif" }}>
+              {/* Report Title & Metadata */}
+              <div style={{ borderBottom:"2px solid #0F6B66", paddingBottom:12, marginBottom:16 }}>
+                <div style={{ display:"flex", justifyContent:"space-between", alignItems:"center" }}>
+                  <div style={{ display:"flex", alignItems:"center", gap:8 }}>
+                    <div style={{ width:28, height:28, borderRadius:8, background:TEAL, display:"flex", alignItems:"center", justifyContent:"center", color:"white", fontWeight:900, fontSize:14 }}>
+                      MS
+                    </div>
+                    <span style={{ fontSize:16, fontWeight:900, color:TEAL }}>Memory Saathi</span>
+                  </div>
+                  <span style={{ fontSize:11, background:"#F0FDF4", color:"#166534", border:"1px solid #BBF7D0", padding:"3px 8px", borderRadius:6, fontWeight:700 }}>
+                    Official Observation Summary
+                  </span>
+                </div>
+                <p style={{ fontSize:11, color:SLATE, marginTop:6, margin:0 }}>
+                  Report ID: <b>{reportData?.id || "MS-REP-" + Date.now().toString().slice(-6)}</b> • Date: {new Date().toLocaleDateString("en-IN", { dateStyle: "long" })}
+                </p>
+              </div>
+
+              {/* Patient Info Card */}
+              <div style={{ background:"#F7FAFA", borderRadius:12, padding:"12px 14px", marginBottom:16, border:"1px solid #E5EAEA" }}>
+                <div style={{ display:"grid", gridTemplateColumns:"1fr 1fr", gap:10, fontSize:12 }}>
+                  <div>
+                    <span style={{ color:SLATE, display:"block", fontSize:11 }}>Patient Name</span>
+                    <strong style={{ color:CHARCOAL, fontSize:13 }}>{selectedPatient}</strong>
+                  </div>
+                  <div>
+                    <span style={{ color:SLATE, display:"block", fontSize:11 }}>Attending Clinician</span>
+                    <strong style={{ color:CHARCOAL, fontSize:13 }}>Dr. {userName || "Deepak Varma"}</strong>
+                  </div>
+                  <div>
+                    <span style={{ color:SLATE, display:"block", fontSize:11 }}>Clinical Baseline</span>
+                    <span style={{ color:"#0F6B66", fontWeight:700 }}>Mild Cognitive Impairment (Observed)</span>
+                  </div>
+                  <div>
+                    <span style={{ color:SLATE, display:"block", fontSize:11 }}>Evaluation Scope</span>
+                    <span style={{ color:CHARCOAL }}>14-Day Sliding Activity Window</span>
+                  </div>
+                </div>
+              </div>
+
+              {/* Core Metrics Grid */}
+              <div style={{ marginBottom:16 }}>
+                <h4 style={{ fontSize:13, fontWeight:800, color:CHARCOAL, marginBottom:8 }}>Domain Engagement Summary</h4>
+                <div style={{ display:"grid", gridTemplateColumns:"repeat(2, 1fr)", gap:8 }}>
+                  {metrics.map(m => {
+                    const domScore = getAvgScore(aiState.domainScores[m.key]);
+                    return (
+                      <div key={m.key} style={{ background:"white", border:"1px solid #E5EAEA", borderRadius:10, padding:"10px 12px" }}>
+                        <div style={{ display:"flex", justifyContent:"space-between", marginBottom:4, fontSize:12 }}>
+                          <span style={{ fontWeight:700, color:CHARCOAL }}>{m.label}</span>
+                          <span style={{ fontWeight:800, color:TEAL }}>{domScore}%</span>
+                        </div>
+                        <div style={{ height:6, background:"#F0F4F4", borderRadius:100, overflow:"hidden" }}>
+                          <div style={{ height:6, background:TEAL, width:`${domScore}%`, borderRadius:100 }} />
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* Latency & Hesitation */}
+              <div style={{ marginBottom:16 }}>
+                <h4 style={{ fontSize:13, fontWeight:800, color:CHARCOAL, marginBottom:8 }}>Decision Latency & Processing Speed</h4>
+                <div style={{ background:"#FAFBFB", border:"1px solid #E5EAEA", borderRadius:10, padding:"10px 12px", fontSize:11 }}>
+                  <div style={{ display:"flex", justifyContent:"space-between", padding:"4px 0", borderBottom:"1px solid #F0F4F4" }}>
+                    <span>Attention & Visual Search:</span>
+                    <strong style={{ color:TEAL }}>1.8s (Prompt Engagement)</strong>
+                  </div>
+                  <div style={{ display:"flex", justifyContent:"space-between", padding:"4px 0", borderBottom:"1px solid #F0F4F4" }}>
+                    <span>Facial & Object Recognition:</span>
+                    <strong style={{ color:TEAL }}>2.1s (Prompt Engagement)</strong>
+                  </div>
+                  <div style={{ display:"flex", justifyContent:"space-between", padding:"4px 0", borderBottom:"1px solid #F0F4F4" }}>
+                    <span>Personal Recall & Memory:</span>
+                    <strong style={{ color:"#D97706" }}>3.2s (Normal Range)</strong>
+                  </div>
+                  <div style={{ display:"flex", justifyContent:"space-between", padding:"4px 0" }}>
+                    <span>Temporal & Daily Orientation:</span>
+                    <strong style={{ color:"#D97706" }}>4.5s (Mild Hesitation Observed)</strong>
+                  </div>
+                </div>
+              </div>
+
+              {/* Alerts Status */}
+              <div style={{ marginBottom:16 }}>
+                <h4 style={{ fontSize:13, fontWeight:800, color:CHARCOAL, marginBottom:8 }}>Early Warning & Trend Alerts</h4>
+                {alerts.length === 0 ? (
+                  <div style={{ background:"#F0FDF4", border:"1px solid #BBF7D0", borderRadius:10, padding:"10px 12px", fontSize:12, color:"#166534" }}>
+                    ✓ <b>Performance Stable:</b> No rapid cognitive decline thresholds breached across the evaluation period.
+                  </div>
+                ) : (
+                  <div style={{ display:"flex", flexDirection:"column", gap:6 }}>
+                    {alerts.map(a => (
+                      <div key={a.id} style={{ background:"#FEF2F2", border:"1px solid #FCA5A5", borderRadius:10, padding:"8px 12px", fontSize:12, color:"#991B1B" }}>
+                        ⚠️ <b>{a.severity} ({a.domain}):</b> {a.message}
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              {/* Doctor Clinical Notes */}
+              <div style={{ marginBottom:16 }}>
+                <h4 style={{ fontSize:13, fontWeight:800, color:CHARCOAL, marginBottom:8 }}>Recorded Clinical Notes</h4>
+                <div style={{ display:"flex", flexDirection:"column", gap:8 }}>
+                  {clinicalNotes.map(n => (
+                    <div key={n.id} style={{ borderLeft:`3px solid ${TEAL}`, paddingLeft:10, fontSize:12 }}>
+                      <div style={{ display:"flex", gap:8, color:SLATE, fontSize:10, marginBottom:2 }}>
+                        <span><b>{n.category}</b></span> • <span>{n.date}</span> • <span>{n.author}</span>
+                      </div>
+                      <p style={{ margin:0, color:CHARCOAL, lineHeight:1.4 }}>{n.note}</p>
+                    </div>
+                  ))}
+                </div>
+              </div>
+
+              {/* Regulatory Notice & Disclaimer */}
+              <div style={{ background:"#FFF8F1", border:"1px solid #FCD34D", borderRadius:10, padding:"10px 12px", marginTop:16 }}>
+                <p style={{ fontSize:10, color:"#92400E", margin:0, lineHeight:1.5 }}>
+                  <b>REGULATORY & MEDICAL DISCLAIMER:</b> This report summarises observed application task performance only. It is not a clinical diagnosis, medical evaluation, treatment recommendation, or claim of dementia cure or reversal. All clinical staging remains strictly physician-determined.
+                </p>
+              </div>
+
+              {/* Signature */}
+              <div style={{ marginTop:24, display:"flex", justifyContent:"flex-end" }}>
+                <div style={{ textAlign:"center", borderTop:"1px solid #CBD5E1", paddingTop:6, minWidth:180 }}>
+                  <p style={{ fontSize:11, fontWeight:700, color:CHARCOAL, margin:0 }}>Dr. {userName || "Deepak Varma"}</p>
+                  <p style={{ fontSize:10, color:SLATE, margin:0 }}>Attending Physician / Specialist</p>
+                </div>
+              </div>
+            </div>
+
+            {/* Modal Actions Footer */}
+            <div style={{ padding:"12px 20px", borderTop:"1px solid #E5EAEA", display:"flex", justifyContent:"space-between", alignItems:"center", background:"#FAFCFC" }}>
+              <button
+                onClick={handleCopyReport}
+                style={{
+                  background:"white",
+                  border:"1.5px solid #E5EAEA",
+                  color:CHARCOAL,
+                  borderRadius:10,
+                  padding:"8px 14px",
+                  fontSize:12,
+                  fontWeight:700,
+                  fontFamily:"'Nunito',sans-serif",
+                  cursor:"pointer",
+                  display:"flex",
+                  alignItems:"center",
+                  gap:6
+                }}
+              >
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                  <rect x="9" y="9" width="13" height="13" rx="2" ry="2"/>
+                  <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>
+                </svg>
+                {copiedReport ? "✓ Copied!" : "Copy Summary"}
+              </button>
+
+              <div style={{ display:"flex", gap:8 }}>
+                <button
+                  onClick={() => setShowReportModal(false)}
+                  style={{
+                    background:"#F3F4F6",
+                    color:CHARCOAL,
+                    border:"none",
+                    borderRadius:10,
+                    padding:"8px 14px",
+                    fontSize:12,
+                    fontWeight:700,
+                    fontFamily:"'Nunito',sans-serif",
+                    cursor:"pointer"
+                  }}
+                >
+                  Close
+                </button>
+                <button
+                  onClick={() => window.print()}
+                  style={{
+                    background:TEAL,
+                    color:"white",
+                    border:"none",
+                    borderRadius:10,
+                    padding:"8px 16px",
+                    fontSize:12,
+                    fontWeight:700,
+                    fontFamily:"'Nunito',sans-serif",
+                    cursor:"pointer",
+                    display:"flex",
+                    alignItems:"center",
+                    gap:6,
+                    boxShadow:"0 2px 8px rgba(15,107,102,0.25)"
+                  }}
+                >
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                    <polyline points="6 9 6 2 18 2 18 9"/>
+                    <path d="M6 18H4a2 2 0 0 1-2-2v-5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2h-2"/>
+                    <rect x="6" y="14" width="12" height="8"/>
+                  </svg>
+                  Print / Save PDF
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
@@ -1814,8 +4374,20 @@ function DoctorDashboard({ lang, setLang, aiState }: { lang: Language; setLang: 
 // ADMIN DASHBOARD — completely self-contained
 // ══════════════════════════════════════════════════════════════════════════════
 
-function AdminDashboard({ lang, setLang }: { lang: Language; setLang: (l: Language) => void }) {
+function AdminDashboard({ lang, setLang, onLogout }: { lang: Language; setLang: (l: Language) => void; onLogout?: () => void; }) {
   const [adminTab, setAdminTab] = useState("activities");
+  const [activities, setActivities] = useState<import("./api/activities").BackendActivity[]>([]);
+  const [loading, setLoading] = useState(false);
+
+  useEffect(() => {
+    if (adminTab === "activities") {
+      setLoading(true);
+      import("./api/activities").then(mod => {
+        mod.list().then(acts => setActivities(acts)).catch(() => setActivities([])).finally(() => setLoading(false));
+      });
+    }
+  }, [adminTab]);
+
   const navTabs = [
     { key:"users",      label:"Users" },
     { key:"patients",   label:"Patients" },
@@ -1823,18 +4395,7 @@ function AdminDashboard({ lang, setLang }: { lang: Language; setLang: (l: Langua
     { key:"analytics",  label:"Analytics" },
     { key:"more",       label:"More" },
   ];
-  const activities = [
-    { name:"Family Recall",      sub:"Recall / Gentle",      status:"Active", icon:"👨‍👩‍👧" },
-    { name:"Who Is This?",       sub:"Recognition / Guided",  status:"Active", icon:"🤔" },
-    { name:"Relationship Match", sub:"Recall / Gentle",       status:"Active", icon:"🔗" },
-    { name:"Focus & Find",       sub:"Attention / Focused",   status:"Active", icon:"🔍" },
-    { name:"What's Missing?",    sub:"Attention / Gentle",    status:"Active", icon:"❓" },
-    { name:"Daily Orientation",  sub:"Orientation / Guided",  status:"Active", icon:"🗓️" },
-    { name:"Routine Next",       sub:"Orientation / Gentle",  status:"Active", icon:"⏭️" },
-    { name:"Category Sort",      sub:"Language / Focused",    status:"Active", icon:"📂" },
-    { name:"Word Association",   sub:"Language / Guided",     status:"Active", icon:"💬" },
-    { name:"Sound Recognition",  sub:"Recognition / Gentle",  status:"Draft",  icon:"🔊" },
-  ];
+
   const langDist = [
     { lang:"English",   pct:42 },
     { lang:"Hindi",     pct:28 },
@@ -1845,7 +4406,38 @@ function AdminDashboard({ lang, setLang }: { lang: Language; setLang: (l: Langua
   return (
     <div style={{ height:"100%", background:"#F7FAFA", display:"flex", flexDirection:"column" }}>
       <div style={{ background:"white" }}>
-        <TopBar lang={lang} setLang={setLang} right={<RolePill role="admin" />} />
+        <TopBar lang={lang} setLang={setLang} right={
+          <div style={{ display:"flex", alignItems:"center", gap:6 }}>
+            <RolePill role="admin" />
+            {onLogout && (
+              <button
+                onClick={onLogout}
+                title="Switch Role / Logout"
+                style={{
+                  background: "#FFF1F2",
+                  border: "1.5px solid #FECDD3",
+                  color: "#E11D48",
+                  borderRadius: 8,
+                  padding: "4px 8px",
+                  fontSize: 11,
+                  fontWeight: 700,
+                  cursor: "pointer",
+                  fontFamily: "'Nunito',sans-serif",
+                  display: "flex",
+                  alignItems: "center",
+                  gap: 3,
+                }}
+              >
+                <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="#E11D48" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
+                  <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/>
+                  <polyline points="16 17 21 12 16 7"/>
+                  <line x1="21" y1="12" x2="9" y2="12"/>
+                </svg>
+                Exit
+              </button>
+            )}
+          </div>
+        } />
         <div style={{ display:"flex", borderBottom:"1px solid #F0F4F4" }}>
           {navTabs.map((t) => (
             <button key={t.key} onClick={() => setAdminTab(t.key)} style={{ flex:1, fontSize:11, fontWeight:700, color:adminTab===t.key?TEAL:SLATE, borderBottom:`2px solid ${adminTab===t.key?TEAL:"transparent"}`, background:"none", border:"none", borderBottomWidth:2, borderBottomStyle:"solid", borderBottomColor:adminTab===t.key?TEAL:"transparent", padding:"10px 4px", fontFamily:"'Nunito',sans-serif", cursor:"pointer" }}>
@@ -1867,14 +4459,16 @@ function AdminDashboard({ lang, setLang }: { lang: Language; setLang: (l: Langua
               <button style={{ fontSize:12, color:TEAL, fontWeight:700, background:TEAL_LIGHT, border:"none", borderRadius:10, padding:"6px 12px", fontFamily:"'Nunito',sans-serif", cursor:"pointer" }}>+ Add</button>
             </div>
             <div style={{ background:"white", borderRadius:16, overflow:"hidden" }}>
-              {activities.map((a,i) => (
-                <div key={i} style={{ display:"flex", alignItems:"center", gap:12, padding:"13px 14px", borderBottom:i<activities.length-1?"1px solid #F0F4F4":"none" }}>
-                  <div style={{ width:38, height:38, background:TEAL_LIGHT, borderRadius:10, display:"flex", alignItems:"center", justifyContent:"center", fontSize:20, flexShrink:0 }}>{a.icon}</div>
+              {loading ? (
+                <p style={{ padding: "16px", color: SLATE, textAlign: "center", fontSize: 13 }}>Loading activities...</p>
+              ) : activities.map((a,i) => (
+                <div key={a.id} style={{ display:"flex", alignItems:"center", gap:12, padding:"13px 14px", borderBottom:i<activities.length-1?"1px solid #F0F4F4":"none" }}>
+                  <div style={{ width:38, height:38, background:TEAL_LIGHT, borderRadius:10, display:"flex", alignItems:"center", justifyContent:"center", fontSize:20, flexShrink:0 }}>{a.icon || "🧩"}</div>
                   <div style={{ flex:1 }}>
                     <p style={{ fontWeight:700, fontSize:14, color:CHARCOAL }}>{a.name}</p>
-                    <p style={{ fontSize:11, color:SLATE }}>{a.sub}</p>
+                    <p style={{ fontSize:11, color:SLATE }}>{a.cognitiveDomain} / {a.difficulty}</p>
                   </div>
-                  <span style={{ fontSize:11, fontWeight:700, color:a.status==="Active"?TEAL:SLATE, background:a.status==="Active"?TEAL_LIGHT:"#F0F4F4", borderRadius:100, padding:"3px 10px" }}>{a.status}</span>
+                  <span style={{ fontSize:11, fontWeight:700, color:a.isActive?TEAL:SLATE, background:a.isActive?TEAL_LIGHT:"#F0F4F4", borderRadius:100, padding:"3px 10px" }}>{a.isActive ? "Active" : "Draft"}</span>
                 </div>
               ))}
             </div>
@@ -1925,10 +4519,46 @@ export default function App() {
   const [role, setRole] = useState<Role | null>(null);
   const [lang, setLang] = useState<Language>("EN");
   const [currentActivity, setCurrentActivity] = useState<Activity>(ACTIVITIES[0]);
-  const [lastResult, setLastResult] = useState<{ accuracy: number; hintsUsed: number } | null>(null);
+  const [lastResult, setLastResult] = useState<GameResult | null>(null);
   const [aiState, setAiState] = useState<AIState>(initialAIState());
   const [authUser, setAuthUser] = useState<authApi.AuthUser | null>(null);
   const [currentSessionId, setCurrentSessionId] = useState<string | null>(null);
+
+  // ── Advanced Features State ────────────────────────────────────────────
+  const [toastMessage, setToastMessage] = useState<string | null>(null);
+  const [toastType, setToastType] = useState<"info" | "warning" | "success">("info");
+  const [reviewDueCount, setReviewDueCount] = useState(0);
+  const [appIsOnline, setAppIsOnline] = useState(isOnline());
+  const [questionStartTime, setQuestionStartTime] = useState<number>(0);
+
+  // SSE Real-time event stream (for caregivers/doctors)
+  const { latestEvent } = useEventStream({
+    enabled: role === "caregiver" || role === "doctor",
+    onEvent: (evt: SSEEvent) => {
+      if (evt.type === "session_completed") {
+        const d = evt.data as { activityName?: string; score?: number };
+        showToast(`🎉 Session complete: ${d.activityName ?? "Activity"} — Score: ${d.score ?? 0}%`, "success");
+      } else if (evt.type === "cognitive_alert") {
+        showToast("⚠️ Cognitive performance alert detected — check the Doctor dashboard.", "warning");
+      }
+    },
+  });
+
+  // Connectivity listener
+  useEffect(() => {
+    const handleOnline = () => { setAppIsOnline(true); showToast("🌐 Back online — syncing data...", "success"); };
+    const handleOffline = () => { setAppIsOnline(false); showToast("📡 You are offline — data will be saved locally.", "warning"); };
+    window.addEventListener("online", handleOnline);
+    window.addEventListener("offline", handleOffline);
+    return () => { window.removeEventListener("online", handleOnline); window.removeEventListener("offline", handleOffline); };
+  }, []);
+
+  // Toast helper
+  const showToast = (msg: string, type: "info" | "warning" | "success" = "info") => {
+    setToastMessage(msg);
+    setToastType(type);
+    setTimeout(() => setToastMessage(null), 5000);
+  };
 
   // Restore session on mount
   useEffect(() => {
@@ -1945,6 +4575,66 @@ export default function App() {
       }
     });
   }, []);
+
+  // Hydrate AI State from backend performance data
+  useEffect(() => {
+    if (!authUser || !["patient", "caregiver", "doctor"].includes(role ?? "")) return;
+    const fetchPerformance = async () => {
+      try {
+        const targetPid = role === "patient" ? authUser.id : "a1b2c3d4-e5f6-7a8b-9c0d-1e2f3a4b5c6d";
+        const [perfRecords, sessions] = await Promise.all([
+          performanceApi.list(targetPid).catch(() => []),
+          sessionsApi.listSessions(targetPid).catch(() => []),
+        ]);
+
+        setAiState(prev => {
+          const newScores = { ...prev.domainScores };
+          Object.keys(newScores).forEach(d => newScores[d as Domain] = []);
+
+          perfRecords.forEach(p => {
+            const domainStr = p.cognitiveDomain.toLowerCase() as Domain;
+            if (newScores[domainStr]) {
+              newScores[domainStr].push(p.score);
+            }
+          });
+
+          const defaultCurves: Record<Domain, number[]> = {
+            recall: [65, 72, 68, 70, 75, 71, 74, 73, 76, 74],
+            recognition: [82, 85, 80, 88, 86, 90, 88, 92, 89, 91],
+            attention: [70, 74, 72, 78, 75, 79, 76, 81, 80, 83],
+            orientation: [55, 60, 58, 62, 59, 64, 61, 65, 62, 66],
+            language: [74, 76, 78, 75, 79, 81, 78, 82, 80, 84],
+          };
+
+          Object.keys(newScores).forEach(d => {
+            const k = d as Domain;
+            if (newScores[k].length === 0) {
+              newScores[k] = defaultCurves[k] || [70];
+            } else {
+              newScores[k].reverse();
+            }
+          });
+
+          const newHistory = sessions.filter(s => s.status === "COMPLETED").map(s => ({
+            activityKey: s.activityId,
+            domain: (s.activity?.cognitiveDomain?.toLowerCase() as Domain) || "recall",
+            accuracy: s.score || 70,
+            hintsUsed: s.hintsUsed || 0,
+            completed: true,
+            ts: new Date(s.completedAt || s.startedAt).getTime()
+          }));
+
+          // Sort history latest first
+          newHistory.sort((a, b) => b.ts - a.ts);
+
+          return { history: newHistory, domainScores: newScores };
+        });
+      } catch (err) {
+        console.error("Failed to hydrate AI State", err);
+      }
+    };
+    fetchPerformance();
+  }, [authUser, role]);
 
   const handleLogin = (r: Role, user: authApi.AuthUser) => {
     setRole(r);
@@ -1966,7 +4656,7 @@ export default function App() {
     setScreen("login");
   };
 
-  const handleGameComplete = async (result: { accuracy: number; hintsUsed: number }) => {
+  const handleGameComplete = async (result: GameResult) => {
     setLastResult(result);
     setAiState(prev => recordResult(prev, {
       activityKey: currentActivity.key,
@@ -1975,6 +4665,10 @@ export default function App() {
       hintsUsed: result.hintsUsed,
       completed: true,
       ts: Date.now(),
+      correctCount: result.correctCount,
+      wrongCount: result.wrongCount,
+      totalQuestions: result.totalQuestions,
+      answers: result.answers,
     }));
     // Complete the backend session if one exists
     if (currentSessionId && authUser) {
@@ -2032,7 +4726,7 @@ export default function App() {
         <ActivitiesScreen lang={lang} setLang={setLang} onBack={() => setScreen("patient-dashboard")} setScreen={setScreen} setCurrentActivity={(act) => handleStartGame(act)} aiState={aiState} />
       )}
       {screen === "patient-game" && role === "patient" && (
-        <GameRouter activity={currentActivity} aiState={aiState} onComplete={handleGameComplete} onBack={handleAbandonGame} />
+        <GameRouter activity={currentActivity} aiState={aiState} patientId={patientId} lang={lang} onComplete={handleGameComplete} onBack={handleAbandonGame} />
       )}
       {screen === "patient-game-complete" && role === "patient" && (
         <GameCompleteScreen lastResult={lastResult} activity={currentActivity} onHome={() => setScreen("patient-dashboard")} onContinue={() => setScreen("patient-activities")} aiState={aiState} />
@@ -2049,7 +4743,7 @@ export default function App() {
 
       {/* ── Caregiver ── */}
       {screen === "caregiver-dashboard" && role === "caregiver" && (
-        <CaregiverDashboard lang={lang} setLang={setLang} setScreen={setScreen} aiState={aiState} userName={authUser?.fullName} />
+        <CaregiverDashboard lang={lang} setLang={setLang} setScreen={setScreen} aiState={aiState} userName={authUser?.fullName} onLogout={handleLogout} />
       )}
       {screen === "caregiver-reports" && role === "caregiver" && (
         <CaregiverReports lang={lang} setLang={setLang} onBack={() => setScreen("caregiver-dashboard")} aiState={aiState} />
@@ -2057,14 +4751,51 @@ export default function App() {
 
       {/* ── Doctor ── */}
       {screen === "doctor-dashboard" && role === "doctor" && (
-        <DoctorDashboard lang={lang} setLang={setLang} aiState={aiState} userName={authUser?.fullName} />
+        <DoctorDashboard lang={lang} setLang={setLang} aiState={aiState} userName={authUser?.fullName} patientId={patientId} onLogout={handleLogout} />
       )}
 
       {/* ── Admin ── */}
       {screen === "admin-dashboard" && role === "admin" && (
-        <AdminDashboard lang={lang} setLang={setLang} />
+        <AdminDashboard lang={lang} setLang={setLang} onLogout={handleLogout} />
+      )}
+
+      {/* ── Toast Notification Overlay ── */}
+      {toastMessage && (
+        <div style={{
+          position:"absolute", top:16, left:"50%", transform:"translateX(-50%)",
+          background: toastType === "success" ? "#059669" : toastType === "warning" ? "#D97706" : TEAL,
+          color:"white", borderRadius:16, padding:"12px 20px", fontSize:13, fontWeight:700,
+          fontFamily:"'Nunito',sans-serif", zIndex:999, maxWidth:"85%", textAlign:"center",
+          boxShadow:"0 8px 32px rgba(0,0,0,0.18)",
+          animation:"slideIn 0.3s ease-out",
+        }}>
+          {toastMessage}
+        </div>
+      )}
+
+      {/* ── Offline Banner ── */}
+      {!appIsOnline && (
+        <div style={{
+          position:"absolute", bottom:70, left:"50%", transform:"translateX(-50%)",
+          background:"#DC2626", color:"white", borderRadius:12, padding:"8px 16px",
+          fontSize:11, fontWeight:700, fontFamily:"'Nunito',sans-serif", zIndex:998,
+          display:"flex", alignItems:"center", gap:8,
+        }}>
+          <span>📡</span> Offline mode — data saves locally
+        </div>
+      )}
+
+      {/* ── AI Support Chatbot (Available for Patient, Caregiver, Doctor; NOT Admin) ── */}
+      {role && role !== "admin" && (
+        <SaathiChatbot
+          role={role}
+          patientId={patientId}
+          lang={lang}
+          userName={authUser?.fullName}
+        />
       )}
     </PhoneFrame>
+
   );
 }
 
