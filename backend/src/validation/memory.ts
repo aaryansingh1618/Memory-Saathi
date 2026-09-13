@@ -1,14 +1,14 @@
 import { z } from "zod";
 
 const memoryType = z.enum(["PEOPLE", "PLACES", "OBJECTS", "EVENTS", "PERSONAL_FACTS", "ROUTINES"]);
-const url = z.string().url().max(2048);
+const imageOrUrl = z.string().max(5000000);
 const fields = z.object({
   type: memoryType,
   title: z.string().trim().min(1).max(200),
   relationship: z.string().trim().max(100).optional().nullable(),
   description: z.string().trim().max(5000).optional().nullable(),
-  imageUrl: url.optional().nullable(),
-  audioUrl: url.optional().nullable(),
+  imageUrl: imageOrUrl.optional().nullable(),
+  audioUrl: imageOrUrl.optional().nullable(),
   metadata: z.record(z.unknown()).optional().nullable(),
 });
 

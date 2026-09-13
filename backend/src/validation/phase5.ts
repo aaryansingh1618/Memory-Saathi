@@ -6,6 +6,7 @@ export const patientSchema = params({ patientId: uuid });
 export const sessionSchema = params({ patientId: uuid, sessionId: uuid });
 export const routineSchema = params({ patientId: uuid, routineId: uuid });
 export const reminderSchema = params({ patientId: uuid, routineId: uuid, reminderId: uuid });
+export const alertSchema = params({ patientId: uuid, alertId: uuid });
 const difficulty = z.enum(["GENTLE", "GUIDED", "FOCUSED"]);
 const recurrence = z.enum(["DAILY", "WEEKLY", "MONTHLY", "ONCE"]);
 export const startSessionSchema = z.object({ params: z.object({ patientId: uuid }), body: z.object({ activityId: uuid, difficulty, language: z.string().min(2).max(10).optional(), metadata: z.record(z.unknown()).optional().nullable() }) });

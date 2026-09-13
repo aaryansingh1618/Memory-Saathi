@@ -21,3 +21,15 @@ export const reminderCreate = asyncHandler(async (req: AuthRequest, res: Respons
 export const reminderList = asyncHandler(async (req: AuthRequest, res: Response) => res.json({ success: true, data: { reminders: await service.reminders(req.params.patientId, req.params.routineId) } }));
 export const reminderUpdate = asyncHandler(async (req: AuthRequest, res: Response) => res.json({ success: true, data: { reminder: await service.updateReminder(req.params.patientId, req.params.routineId, req.params.reminderId, req.body) } }));
 export const reminderDelete = asyncHandler(async (req: AuthRequest, res: Response) => res.json({ success: true, data: { reminder: await service.deactivateReminder(req.params.patientId, req.params.routineId, req.params.reminderId) } }));
+export const alertList = asyncHandler(async (req: AuthRequest, res: Response) => {
+  const { getActiveAlerts } = await import("../services/cognitive-analysis.service.js");
+  res.json({ success: true, data: { alerts: await getActiveAlerts(req.params.patientId) } });
+});
+export const alertAck = asyncHandler(async (req: AuthRequest, res: Response) => {
+  const { acknowledgeAlert } = await import("../services/cognitive-analysis.service.js");
+  res.json({ success: true, data: { alert: await acknowledgeAlert(req.params.alertId, req.user!.email || req.user!.id) } });
+});
+export const reviewDue = asyncHandler(async (req: AuthRequest, res: Response) => {
+  const { getDueCards } = await import("../services/spaced-repetition.service.js");
+  res.json({ success: true, data: await getDueCards(req.params.patientId) });
+});

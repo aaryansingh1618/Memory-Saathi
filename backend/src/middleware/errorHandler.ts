@@ -20,9 +20,13 @@ export function errorHandler(
 
   // Zod validation errors
   if (err instanceof ZodError) {
+    const firstIssue = err.issues[0];
+    const message = firstIssue?.message && firstIssue.message !== "Required" 
+      ? firstIssue.message 
+      : `Validation failed: ${firstIssue?.path?.join(".") ?? "input"} is required`;
     res.status(400).json({
       success: false,
-      error: "Validation failed",
+      error: message,
       details: err.flatten().fieldErrors,
     });
     return;

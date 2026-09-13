@@ -24,3 +24,6 @@ phase5Router.get("/routines/:routineId/reminders", requireRoles("PATIENT", "CARE
 phase5Router.post("/routines/:routineId/reminders", requireRoles("PATIENT", "CAREGIVER", "ADMIN"), validate(v.createReminderSchema), c.reminderCreate);
 phase5Router.patch("/routines/:routineId/reminders/:reminderId", requireRoles("PATIENT", "CAREGIVER", "ADMIN"), validate(v.updateReminderSchema), c.reminderUpdate);
 phase5Router.delete("/routines/:routineId/reminders/:reminderId", requireRoles("PATIENT", "CAREGIVER", "ADMIN"), validate(v.reminderSchema), c.reminderDelete);
+phase5Router.get("/alerts", requireRoles("PATIENT", "CAREGIVER", "DOCTOR", "ADMIN"), validate(v.patientSchema), c.alertList);
+phase5Router.post("/alerts/:alertId/ack", requireRoles("DOCTOR", "CAREGIVER", "ADMIN"), validate(v.alertSchema), c.alertAck);
+phase5Router.get("/reviews/due", requireRoles("PATIENT", "CAREGIVER", "ADMIN"), validate(v.patientSchema), c.reviewDue);
