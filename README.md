@@ -29,6 +29,7 @@ npm install
 npm run dev        # frontend (Vite)
 npm run build      # production build
 npm run preview    # preview the production build
+npm run typecheck  # TypeScript check without emitting files
 ```
 
 Backend setup and API details live in `backend/`; the integration plan is in
